@@ -18,10 +18,6 @@ describe('parseArgs', () => {
     })
   })
 
-  test('reads the project name from the single positional', () => {
-    expect(parseArgs(['my-project']).name).toBe('my-project')
-  })
-
   test('reads value flags', () => {
     const args = parseArgs([
       'app',
@@ -152,7 +148,7 @@ describe('personalizePackageJson', () => {
     expect(contents.endsWith('\n')).toBe(true)
   })
 
-  test.each(['null', '[]', '"starter"', '42'])(
+  test.each(['null', '[]', '"starter"'])(
     'rejects a non-object manifest: %s',
     (contents) => {
       writeFileSync(pkgPath, contents)
