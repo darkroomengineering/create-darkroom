@@ -38,6 +38,7 @@ import {
   realpathSync,
   rmSync,
   type Stats,
+  statSync,
   writeFileSync,
 } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
@@ -237,6 +238,7 @@ function removeStarterOnlyPaths(projectPath: string): void {
 
 /** Bytes read per chunk while hashing a file. */
 const HASH_CHUNK = 1024 * 1024
+const GIT_TIMEOUT_MS = 30_000
 
 /**
  * Open for reading without following a final symlink and without blocking on a
@@ -371,7 +373,7 @@ function fingerprintEntry(
     return `link:${readlinkSync(path, { encoding: 'buffer' }).toString('hex')}`
   }
   if (stat.isFile()) {
-    return `file:${(stat.mode & 0o777).toString(8)}:${hashFile(path)}`
+    return `file:${(stat.mode & 0o7777).toString(8)}:${hashFile(path)}`
   }
   if (stat.isDirectory()) return 'dir'
   if (stat.isFIFO()) return 'fifo'
@@ -399,54 +401,121 @@ function fingerprintEntry(
  * so any error here (a non-UTF-8 path, a symlinked ancestor, an unreadable
  * file) yields undefined, which callers report as "unknown".
  */
-export function snapshotTree(projectPath: string): string | undefined {
+export function snapshotTree(
+  projectPath: string,
+  timeoutMs = GIT_TIMEOUT_MS,
+): string | undefined {
+  return createSnapshotter(projectPath, timeoutMs)()
+}
+
+/** Where the project root was when the snapshotter was created. */
+interface RootIdentity {
+  path: string
+  dev: number
+  ino: number
+}
+
+function captureRoot(projectPath: string): RootIdentity | undefined {
   try {
-    const list = (...args: string[]): string[] => {
-      const result = spawnSync('git', ['ls-files', '-z', ...args], {
-        cwd: projectPath,
-        maxBuffer: 256 * 1024 * 1024,
-      })
-      if (result.status !== 0) throw new Error('git ls-files failed')
-      // `ls-files --others` warns about a directory it cannot open and still
-      // exits 0, which would leave the same files out of both snapshots.
-      if (result.stderr.length > 0) {
-        throw new Error(`git ls-files warned: ${result.stderr.toString()}`)
-      }
-      return decodePathList(result.stdout)
-    }
-
-    // Ignored directories come back as one entry ending in "/"; skip them.
-    const ignored = list(
-      '--others',
-      '--ignored',
-      '--exclude-standard',
-      '--directory',
-    ).filter((entry) => !entry.endsWith('/'))
-    const paths = new Set([
-      ...list('--cached'),
-      // A nested repository is listed as one entry ending in "/".
-      ...list('--others', '--exclude-standard').map((entry) =>
-        entry.endsWith('/') ? entry.slice(0, -1) : entry,
-      ),
-      ...ignored,
-    ])
-
-    for (const path of paths) {
-      if (!isSafeRelativePath(path)) throw new Error(`Unsafe path: ${path}`)
-    }
-
-    const realRoot = realpathSync(projectPath)
-    const cache = new Map<string, boolean>()
-    const fingerprint = createHash('sha256')
-    for (const path of [...paths].sort()) {
-      fingerprint.update(
-        `${path}\0${fingerprintEntry(realRoot, path, cache)}\0`,
-      )
-    }
-    return fingerprint.digest('hex')
+    const { dev, ino } = statSync(projectPath)
+    return { path: realpathSync(projectPath), dev, ino }
   } catch {
     return undefined
   }
+}
+
+function rootIsUnchanged(projectPath: string, root: RootIdentity): boolean {
+  const now = captureRoot(projectPath)
+  return (
+    now !== undefined &&
+    now.path === root.path &&
+    now.dev === root.dev &&
+    now.ino === root.ino
+  )
+}
+
+/**
+ * Pin the project root now and return a function that snapshots it. Setup may
+ * replace the clone with a symlink to another repository; every snapshot from
+ * the returned function checks the root still has the captured canonical path,
+ * device and inode, and is undefined otherwise, so two snapshots never compare
+ * unrelated trees. A root that cannot be captured makes every snapshot
+ * undefined.
+ *
+ * Both git calls have a timeout: git reads ignore rules before any of the
+ * non-blocking opens below apply, so a FIFO left at `.gitignore` would
+ * otherwise block it forever. A timeout kills git and yields undefined.
+ */
+export function createSnapshotter(
+  projectPath: string,
+  timeoutMs = GIT_TIMEOUT_MS,
+): () => string | undefined {
+  const root = captureRoot(projectPath)
+  return () => {
+    if (root === undefined) return undefined
+    try {
+      if (!rootIsUnchanged(projectPath, root)) return undefined
+      return fingerprintTree(projectPath, root, timeoutMs)
+    } catch {
+      return undefined
+    }
+  }
+}
+
+function fingerprintTree(
+  projectPath: string,
+  root: RootIdentity,
+  timeoutMs: number,
+): string | undefined {
+  const list = (...args: string[]): string[] => {
+    const result = spawnSync('git', ['ls-files', '-z', ...args], {
+      cwd: projectPath,
+      maxBuffer: 256 * 1024 * 1024,
+      timeout: timeoutMs,
+      killSignal: 'SIGKILL',
+    })
+    // A timeout sets `error` and leaves `status` null.
+    if (result.error !== undefined || result.status !== 0) {
+      throw new Error('git ls-files failed')
+    }
+    // `ls-files --others` warns about a directory it cannot open and still
+    // exits 0, which would leave the same files out of both snapshots.
+    if (result.stderr.length > 0) {
+      throw new Error(`git ls-files warned: ${result.stderr.toString()}`)
+    }
+    return decodePathList(result.stdout)
+  }
+
+  // Ignored directories come back as one entry ending in "/"; skip them.
+  const ignored = list(
+    '--others',
+    '--ignored',
+    '--exclude-standard',
+    '--directory',
+  ).filter((entry) => !entry.endsWith('/'))
+  const paths = new Set([
+    ...list('--cached'),
+    // A nested repository is listed as one entry ending in "/".
+    ...list('--others', '--exclude-standard').map((entry) =>
+      entry.endsWith('/') ? entry.slice(0, -1) : entry,
+    ),
+    ...ignored,
+  ])
+
+  for (const path of paths) {
+    if (!isSafeRelativePath(path)) throw new Error(`Unsafe path: ${path}`)
+  }
+
+  // The listing ran in whatever `projectPath` resolved to then; make sure that
+  // was still the pinned root before any file is read.
+  if (!rootIsUnchanged(projectPath, root)) return undefined
+
+  const cache = new Map<string, boolean>()
+  const fingerprint = createHash('sha256')
+  for (const path of [...paths].sort()) {
+    fingerprint.update(`${path}\0${fingerprintEntry(root.path, path, cache)}\0`)
+  }
+  return fingerprint.digest('hex')
 }
 
 /**
@@ -552,9 +621,10 @@ async function main(): Promise<void> {
     if (args.keep !== undefined) setupArgs.push('--keep', args.keep)
     if (args.cleanHomepage) setupArgs.push('--clean-homepage')
 
-    const before = snapshotTree(projectPath)
+    const snapshot = createSnapshotter(projectPath)
+    const before = snapshot()
     if (!run('bun', setupArgs, projectPath)) {
-      fail(setupFailureMessage(before, snapshotTree(projectPath), name))
+      fail(setupFailureMessage(before, snapshot(), name))
     }
   } else if (starter.hasSetup) {
     p.log.info('Skipping integration setup — run `bun run setup:project` later')

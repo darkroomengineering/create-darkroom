@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -13,6 +14,7 @@ import {
 import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import {
+  createSnapshotter,
   decodePathList,
   isSafeRelativePath,
   parseArgs,
@@ -204,15 +206,21 @@ describe('snapshotTree', () => {
   }
 
   /** Run `snapshotTree` in a child process so a blocking read fails the test instead of hanging it. */
-  function snapshotInChild(dir: string) {
+  function snapshotInChild(dir: string, gitTimeoutMs?: number) {
     return spawnSync(
       process.execPath,
       [
         '-e',
-        `import { snapshotTree } from ${JSON.stringify(resolve(import.meta.dir, 'index.ts'))}; console.log(String(snapshotTree(process.env.SNAPSHOT_DIR)))`,
+        `import { snapshotTree } from ${JSON.stringify(resolve(import.meta.dir, 'index.ts'))}; const ms = process.env.GIT_TIMEOUT_MS; console.log(String(snapshotTree(process.env.SNAPSHOT_DIR, ms === undefined ? undefined : Number(ms))))`,
       ],
       {
-        env: { ...process.env, SNAPSHOT_DIR: dir },
+        env: {
+          ...process.env,
+          SNAPSHOT_DIR: dir,
+          ...(gitTimeoutMs === undefined
+            ? {}
+            : { GIT_TIMEOUT_MS: String(gitTimeoutMs) }),
+        },
         encoding: 'utf8',
         timeout: 10_000,
       },
@@ -371,6 +379,8 @@ describe('snapshotTree', () => {
       ],
       ['a mode change', (dir) => chmodSync(join(dir, 'keep.txt'), 0o755)],
       ['a permission change', (dir) => chmodSync(join(dir, 'keep.txt'), 0o600)],
+      ['a setuid bit', (dir) => chmodSync(join(dir, 'keep.txt'), 0o4644)],
+      ['a setgid bit', (dir) => chmodSync(join(dir, 'keep.txt'), 0o2644)],
     ]
 
     test.each(mutations)('%s', (_label, mutate) => {
@@ -507,6 +517,67 @@ describe('snapshotTree', () => {
     expect(result.error).toBeUndefined()
     expect(result.status).toBe(0)
     expect(result.stdout.trim()).toMatch(SNAPSHOT_FORMAT)
+  })
+
+  test('a FIFO at .gitignore ends in undefined within the git timeout', () => {
+    // Git reads ignore rules before any non-blocking open applies.
+    rmSync(join(projectPath, '.gitignore'))
+    expect(spawnSync('mkfifo', [join(projectPath, '.gitignore')]).status).toBe(
+      0,
+    )
+    const started = Date.now()
+    const result = snapshotInChild(projectPath, 500)
+    expect(result.error).toBeUndefined()
+    expect(result.status).toBe(0)
+    expect(result.stdout.trim()).toBe('undefined')
+    expect(Date.now() - started).toBeLessThan(8_000)
+  })
+
+  describe('the project root is pinned', () => {
+    let other: string
+    let moved: string
+
+    beforeEach(() => {
+      other = mkdtempSync(join(tmpdir(), 'create-darkroom-other-'))
+      moved = `${projectPath}-moved`
+      git(other, 'init', '--quiet')
+      writeFileSync(join(other, 'unrelated.txt'), 'unrelated\n')
+    })
+
+    afterEach(() => {
+      rmSync(other, { recursive: true, force: true })
+      rmSync(moved, { recursive: true, force: true })
+    })
+
+    test('stays valid while the root is untouched', () => {
+      const snapshot = createSnapshotter(projectPath)
+      const first = snapshot()
+      expect(first).toMatch(SNAPSHOT_FORMAT)
+      expect(snapshot()).toBe(first as string)
+    })
+
+    test('a clone swapped for a symlink to another repo gives undefined', () => {
+      const snapshot = createSnapshotter(projectPath)
+      expect(snapshot()).toMatch(SNAPSHOT_FORMAT)
+      renameSync(projectPath, moved)
+      symlinkSync(other, projectPath)
+      // The other repo is a valid git tree, so only the pin can refuse it.
+      expect(snapshotTree(projectPath)).toMatch(SNAPSHOT_FORMAT)
+      expect(snapshot()).toBeUndefined()
+    })
+
+    test('a clone replaced by a fresh directory at the same path gives undefined', () => {
+      const snapshot = createSnapshotter(projectPath)
+      expect(snapshot()).toMatch(SNAPSHOT_FORMAT)
+      renameSync(projectPath, moved)
+      mkdirSync(projectPath)
+      git(projectPath, 'init', '--quiet')
+      expect(snapshot()).toBeUndefined()
+    })
+
+    test('a root that is missing when the snapshotter is created gives undefined', () => {
+      expect(createSnapshotter(join(projectPath, 'nope'))()).toBeUndefined()
+    })
   })
 
   describe('a directory named U+FEFF followed by ".."', () => {
