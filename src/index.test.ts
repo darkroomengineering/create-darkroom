@@ -512,25 +512,29 @@ describe('snapshotTree', () => {
   describe('a directory named U+FEFF followed by ".."', () => {
     // The decoder only drops a BOM at the start of the whole listing, so the
     // BOM path has to be the first entry: this repo holds nothing else.
+    let privateParent: string
     let bomRepo: string
     let sentinel: string
-    const name = `bom-sentinel-${process.pid}.txt`
+    const name = 'bom-sentinel.txt'
 
     beforeEach(() => {
-      bomRepo = mkdtempSync(join(tmpdir(), 'create-darkroom-bom-'))
+      // A private parent holds both the repo and the sentinel, so nothing is
+      // written into the shared temp directory.
+      privateParent = mkdtempSync(join(tmpdir(), 'create-darkroom-bom-'))
+      bomRepo = join(privateParent, 'repo')
+      mkdirSync(bomRepo)
       git(bomRepo, 'init', '--quiet')
       // The clone's parent holds a file with the same name as the one inside
       // the BOM directory. A decoder that drops the BOM turns
       // "\uFEFF../name" into "../name", which is exactly this file.
-      sentinel = join(bomRepo, '..', name)
+      sentinel = join(privateParent, name)
       writeFileSync(sentinel, 'outside v1\n')
       mkdirSync(join(bomRepo, '\uFEFF..'))
       writeFileSync(join(bomRepo, '\uFEFF..', name), 'inside v1\n')
     })
 
     afterEach(() => {
-      rmSync(sentinel, { force: true })
-      rmSync(bomRepo, { recursive: true, force: true })
+      rmSync(privateParent, { recursive: true, force: true })
     })
 
     test('git lists the BOM path as the first entry', () => {
@@ -572,6 +576,27 @@ describe('snapshotTree', () => {
   test('works in a repository with no commits and no index file yet', () => {
     expect(existsSync(join(projectPath, '.git', 'index'))).toBe(false)
     snap()
+  })
+
+  test('is undefined when git cannot open a directory in the clone', () => {
+    // Skipped as root, where mode 000 is still readable.
+    if (process.getuid?.() === 0) return
+    const locked = join(projectPath, 'locked')
+    mkdirSync(locked)
+    writeFileSync(join(locked, 'hidden.txt'), 'hidden\n')
+    chmodSync(locked, 0o000)
+    try {
+      // git warns on stderr and still exits 0; the snapshot must not trust it.
+      const listing = spawnSync('git', ['ls-files', '--others'], {
+        cwd: projectPath,
+        encoding: 'utf8',
+      })
+      expect(listing.status).toBe(0)
+      expect(listing.stderr).toContain('Permission denied')
+      expect(snapshotTree(projectPath)).toBeUndefined()
+    } finally {
+      chmodSync(locked, 0o755)
+    }
   })
 
   test('is undefined, not a throw, when a file cannot be read', () => {

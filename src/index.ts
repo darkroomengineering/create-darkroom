@@ -407,6 +407,11 @@ export function snapshotTree(projectPath: string): string | undefined {
         maxBuffer: 256 * 1024 * 1024,
       })
       if (result.status !== 0) throw new Error('git ls-files failed')
+      // `ls-files --others` warns about a directory it cannot open and still
+      // exits 0, which would leave the same files out of both snapshots.
+      if (result.stderr.length > 0) {
+        throw new Error(`git ls-files warned: ${result.stderr.toString()}`)
+      }
       return decodePathList(result.stdout)
     }
 
