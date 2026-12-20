@@ -8,6 +8,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
@@ -187,6 +188,21 @@ function git(cwd: string, ...args: string[]): string {
 }
 
 const SNAPSHOT_FORMAT = /^[0-9a-f]{64}$/
+
+/** True when this platform keeps `mode` (a chmod(1) octal string) on a file it was set on. */
+function specialBitLands(mode: string): boolean {
+  const dir = mkdtempSync(join(tmpdir(), 'create-darkroom-mode-'))
+  try {
+    const file = join(dir, 'probe')
+    writeFileSync(file, 'probe\n')
+    return (
+      spawnSync('chmod', [mode, file]).status === 0 &&
+      (statSync(file).mode & 0o7777) === Number.parseInt(mode, 8)
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
 
 describe('snapshotTree', () => {
   let projectPath: string
@@ -379,13 +395,29 @@ describe('snapshotTree', () => {
       ],
       ['a mode change', (dir) => chmodSync(join(dir, 'keep.txt'), 0o755)],
       ['a permission change', (dir) => chmodSync(join(dir, 'keep.txt'), 0o600)],
-      ['a setuid bit', (dir) => chmodSync(join(dir, 'keep.txt'), 0o4644)],
-      ['a setgid bit', (dir) => chmodSync(join(dir, 'keep.txt'), 0o2644)],
     ]
 
     test.each(mutations)('%s', (_label, mutate) => {
       const [before, after] = around(() => mutate(projectPath))
       expect(after).not.toBe(before)
+    })
+
+    // These bits go through chmod(1): Bun 1.3.x's chmodSync drops setuid,
+    // setgid and sticky (it keeps only 0o777), so the bit never lands there. A
+    // platform that still drops the bit, such as a nosuid mount, skips the case
+    // instead of passing or failing on a bit that was never set.
+    describe.each([
+      ['a setuid bit', '4644'],
+      ['a setgid bit', '2644'],
+    ])('%s', (_label, mode) => {
+      const bitLands = specialBitLands(mode)
+      test.skipIf(!bitLands)('changes the digest', () => {
+        const target = join(projectPath, 'keep.txt')
+        const before = snap()
+        expect(spawnSync('chmod', [mode, target]).status).toBe(0)
+        expect(statSync(target).mode & 0o7777).toBe(Number.parseInt(mode, 8))
+        expect(snap()).not.toBe(before)
+      })
     })
 
     test('a symlink retarget', () => {
