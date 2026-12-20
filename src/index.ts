@@ -25,6 +25,7 @@
 
 import { spawnSync } from 'node:child_process'
 import {
+  copyFileSync,
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -230,24 +231,50 @@ function removeStarterOnlyPaths(projectPath: string): void {
 
 /**
  * Fingerprint the project's working tree as a git tree hash, or undefined when
- * git cannot produce one. The hash comes from a throwaway index, so the repo's
- * real index and HEAD are untouched, and it covers file contents, untracked
- * files and deletions. `git status` would miss a file that setup edits while it
- * already shows as modified, which is every file the scaffold touched earlier.
+ * git cannot produce one. The hash comes from a throwaway index seeded with a
+ * copy of the clone's real index, so the real index and HEAD are untouched. The
+ * seed matters: `git add -A` skips an ignored file only while it is untracked,
+ * so the starter's tracked files stay covered even when a `.gitignore` rule
+ * matches them. The hash covers contents, untracked files and deletions.
+ * `git status` would miss a file that setup edits while it already shows as
+ * modified, which is every file the scaffold touched earlier.
+ *
+ * Never throws: setup must still run, and its own failure must stay visible,
+ * so any error here yields undefined, which callers treat as "changed".
  */
 export function snapshotTree(projectPath: string): string | undefined {
-  const indexDir = mkdtempSync(join(tmpdir(), 'create-darkroom-index-'))
-  const options = {
-    cwd: projectPath,
-    encoding: 'utf8',
-    env: { ...process.env, GIT_INDEX_FILE: join(indexDir, 'index') },
-  } as const
+  let indexDir: string | undefined
   try {
+    indexDir = mkdtempSync(join(tmpdir(), 'create-darkroom-index-'))
+    const scratchIndex = join(indexDir, 'index')
+    const options = {
+      cwd: projectPath,
+      encoding: 'utf8',
+      env: { ...process.env, GIT_INDEX_FILE: scratchIndex },
+    } as const
+
+    const located = spawnSync('git', ['rev-parse', '--git-path', 'index'], {
+      cwd: projectPath,
+      encoding: 'utf8',
+    })
+    if (located.status !== 0) return undefined
+    const realIndex = resolve(projectPath, located.stdout.trim())
+    // A repo with no staged files and no commits has no index file yet.
+    if (existsSync(realIndex)) copyFileSync(realIndex, scratchIndex)
+
     if (spawnSync('git', ['add', '-A'], options).status !== 0) return undefined
     const tree = spawnSync('git', ['write-tree'], options)
     return tree.status === 0 ? tree.stdout.trim() : undefined
+  } catch {
+    return undefined
   } finally {
-    rmSync(indexDir, { recursive: true, force: true })
+    if (indexDir !== undefined) {
+      try {
+        rmSync(indexDir, { recursive: true, force: true })
+      } catch {
+        // A leftover temp directory is harmless; never mask the caller's flow.
+      }
+    }
   }
 }
 

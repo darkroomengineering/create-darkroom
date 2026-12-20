@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -172,12 +173,19 @@ describe('personalizePackageJson', () => {
   )
 })
 
+/** Run git in `cwd` and fail the test on a nonzero exit, so setup steps cannot silently no-op. */
+function git(cwd: string, ...args: string[]): string {
+  const result = spawnSync('git', args, { cwd, encoding: 'utf8' })
+  expect(result.status, `git ${args.join(' ')}: ${result.stderr}`).toBe(0)
+  return result.stdout
+}
+
 describe('snapshotTree', () => {
   let projectPath: string
 
   beforeEach(() => {
     projectPath = mkdtempSync(join(tmpdir(), 'create-darkroom-snapshot-'))
-    spawnSync('git', ['init', '--quiet'], { cwd: projectPath })
+    git(projectPath, 'init', '--quiet')
     writeFileSync(join(projectPath, '.gitignore'), 'node_modules/\n')
     writeFileSync(join(projectPath, 'package.json'), '{}\n')
     writeFileSync(join(projectPath, 'keep.txt'), 'keep\n')
@@ -194,12 +202,14 @@ describe('snapshotTree', () => {
   })
 
   test('leaves the repo index untouched', () => {
-    snapshotTree(projectPath)
-    const staged = spawnSync('git', ['diff', '--cached', '--name-only'], {
-      cwd: projectPath,
-      encoding: 'utf8',
-    })
-    expect(staged.stdout).toBe('')
+    git(projectPath, 'add', 'keep.txt')
+    const indexPath = join(projectPath, '.git', 'index')
+    const indexBefore = readFileSync(indexPath)
+    const stagedBefore = git(projectPath, 'ls-files', '-s')
+    writeFileSync(join(projectPath, 'new.txt'), 'new')
+    expect(snapshotTree(projectPath)).toBeDefined()
+    expect(readFileSync(indexPath).equals(indexBefore)).toBe(true)
+    expect(git(projectPath, 'ls-files', '-s')).toBe(stagedBefore)
   })
 
   test('ignores gitignored files', () => {
@@ -227,27 +237,74 @@ describe('snapshotTree', () => {
     expect(snapshotTree(projectPath)).not.toBe(before)
   })
 
-  test('changes when a file that already differs from HEAD is edited again', () => {
-    spawnSync('git', ['add', '-A'], { cwd: projectPath })
-    spawnSync(
-      'git',
-      [
-        '-c',
-        'user.name=t',
-        '-c',
-        'user.email=t@example.com',
-        'commit',
-        '-q',
-        '-m',
-        'init',
-        '--no-gpg-sign',
-      ],
-      { cwd: projectPath },
+  function commitAll(): void {
+    git(projectPath, 'add', '-A')
+    git(
+      projectPath,
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@example.com',
+      'commit',
+      '-q',
+      '-m',
+      'init',
+      '--no-gpg-sign',
     )
+    expect(git(projectPath, 'rev-parse', '--verify', 'HEAD').trim()).toMatch(
+      /^[0-9a-f]{40,64}$/,
+    )
+  }
+
+  test('changes when a file that already differs from HEAD is edited again', () => {
+    commitAll()
     writeFileSync(join(projectPath, 'package.json'), '{"name":"a"}\n')
     const before = snapshotTree(projectPath)
     writeFileSync(join(projectPath, 'package.json'), '{"name":"b"}\n')
     expect(snapshotTree(projectPath)).not.toBe(before)
+  })
+
+  describe('a tracked file that a .gitignore rule matches', () => {
+    beforeEach(() => {
+      writeFileSync(join(projectPath, 'generated.txt'), 'v1\n')
+      commitAll()
+      writeFileSync(
+        join(projectPath, '.gitignore'),
+        'node_modules/\ngenerated.txt\n',
+      )
+      // Still tracked: the rule only hides it from untracked listings.
+      expect(git(projectPath, 'ls-files', 'generated.txt').trim()).toBe(
+        'generated.txt',
+      )
+    })
+
+    test('counts as changed when edited', () => {
+      const before = snapshotTree(projectPath)
+      writeFileSync(join(projectPath, 'generated.txt'), 'v2\n')
+      expect(snapshotTree(projectPath)).not.toBe(before)
+    })
+
+    test('counts as changed when deleted', () => {
+      const before = snapshotTree(projectPath)
+      rmSync(join(projectPath, 'generated.txt'))
+      expect(snapshotTree(projectPath)).not.toBe(before)
+    })
+  })
+
+  test('works in a repository with no commits and no index file yet', () => {
+    expect(existsSync(join(projectPath, '.git', 'index'))).toBe(false)
+    expect(snapshotTree(projectPath)).toMatch(/^[0-9a-f]{40,64}$/)
+  })
+
+  test('is undefined, not a throw, when the scratch directory cannot be created', () => {
+    const saved = process.env.TMPDIR
+    process.env.TMPDIR = join(projectPath, 'does-not-exist')
+    try {
+      expect(snapshotTree(projectPath)).toBeUndefined()
+    } finally {
+      if (saved === undefined) delete process.env.TMPDIR
+      else process.env.TMPDIR = saved
+    }
   })
 
   test('is undefined outside a git repository', () => {
