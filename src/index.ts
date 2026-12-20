@@ -40,7 +40,7 @@ import {
   type Stats,
   writeFileSync,
 } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as p from '@clack/prompts'
 import pc from 'picocolors'
@@ -240,7 +240,18 @@ const HASH_CHUNK = 1024 * 1024
 
 /**
  * Open for reading without following a final symlink and without blocking on a
- * FIFO that was swapped in after the `lstat`, then require a regular file.
+ * FIFO that was swapped in after the `lstat`, require a regular file, then
+ * check again that the parent still resolves inside the clone and that the
+ * path still names the file that was opened.
+ *
+ * SHORTCUT: Node and Bun have no `openat`, so the descriptor cannot be walked
+ * from the clone root one component at a time. The recheck narrows the window
+ * between the parent check and the read, it does not close it: a process that
+ * swaps a parent directory to a symlink and back between the two checks still
+ * gets one read through. Ceiling: the file is hashed, never printed or kept,
+ * and the only output is "changed or unchanged". Upgrade when Bun or Node
+ * exposes `openat` or `O_RESOLVE_BENEATH`, then open each component from a
+ * descriptor on the clone root and drop `parentIsInsideClone`.
  */
 function hashFile(path: string): string {
   const hash = createHash('sha256')
@@ -251,7 +262,16 @@ function hashFile(path: string): string {
     (constants.O_NONBLOCK ?? 0)
   const fd = openSync(path, flags)
   try {
-    if (!fstatSync(fd).isFile()) throw new Error(`Not a regular file: ${path}`)
+    const opened = fstatSync(fd)
+    if (!opened.isFile()) throw new Error(`Not a regular file: ${path}`)
+    const parent = dirname(path)
+    if (realpathSync(parent) !== parent) {
+      throw new Error(`Parent moved while opening: ${path}`)
+    }
+    const named = lstatSync(path)
+    if (named.dev !== opened.dev || named.ino !== opened.ino) {
+      throw new Error(`File replaced while opening: ${path}`)
+    }
     for (;;) {
       const read = readSync(fd, buffer, 0, HASH_CHUNK, null)
       if (read === 0) break
@@ -266,11 +286,28 @@ function hashFile(path: string): string {
 /**
  * Decode `git ls-files -z` output into paths. The decoder is strict: lossy
  * decoding would map different invalid byte sequences to the same replacement
- * characters and merge distinct paths, so one invalid path throws.
+ * characters and merge distinct paths, so one invalid path throws. It keeps a
+ * leading U+FEFF (`ignoreBOM`): by default the decoder drops it, which would
+ * turn a real directory named "\uFEFF.." into "..".
  */
 export function decodePathList(output: Uint8Array): string[] {
-  const text = new TextDecoder('utf-8', { fatal: true }).decode(output)
+  const text = new TextDecoder('utf-8', {
+    fatal: true,
+    ignoreBOM: true,
+  }).decode(output)
   return text.split('\0').filter((entry) => entry !== '')
+}
+
+/**
+ * A listed path must stay a plain relative path under the clone: not empty, not
+ * absolute, and no empty, "." or ".." component. `join` would otherwise
+ * normalize such a path to somewhere outside the clone.
+ */
+export function isSafeRelativePath(path: string): boolean {
+  if (path === '' || path.startsWith('/') || isAbsolute(path)) return false
+  return path
+    .split('/')
+    .every((part) => part !== '' && part !== '.' && part !== '..')
 }
 
 /**
@@ -308,7 +345,7 @@ function parentIsInsideClone(
 
 /**
  * One path's contribution to the fingerprint: raw bytes plus the permission
- * bits for a file, the link's own target text for a symlink (never the file it
+ * bits for a file, the link's own target bytes for a symlink (never the file it
  * points to), a fixed marker for a missing path or a directory (a nested
  * repository), and the bare type for a FIFO, socket or device, which is never
  * opened. Only a missing path is tolerated; any other failure throws.
@@ -329,7 +366,10 @@ function fingerprintEntry(
     if (code === 'ENOENT' || code === 'ENOTDIR') return 'missing'
     throw error
   }
-  if (stat.isSymbolicLink()) return `link:${readlinkSync(path)}`
+  if (stat.isSymbolicLink()) {
+    // Raw bytes: UTF-8 decoding would merge targets that differ in invalid bytes.
+    return `link:${readlinkSync(path, { encoding: 'buffer' }).toString('hex')}`
+  }
   if (stat.isFile()) {
     return `file:${(stat.mode & 0o777).toString(8)}:${hashFile(path)}`
   }
@@ -379,9 +419,16 @@ export function snapshotTree(projectPath: string): string | undefined {
     ).filter((entry) => !entry.endsWith('/'))
     const paths = new Set([
       ...list('--cached'),
-      ...list('--others', '--exclude-standard'),
+      // A nested repository is listed as one entry ending in "/".
+      ...list('--others', '--exclude-standard').map((entry) =>
+        entry.endsWith('/') ? entry.slice(0, -1) : entry,
+      ),
       ...ignored,
     ])
+
+    for (const path of paths) {
+      if (!isSafeRelativePath(path)) throw new Error(`Unsafe path: ${path}`)
+    }
 
     const realRoot = realpathSync(projectPath)
     const cache = new Map<string, boolean>()

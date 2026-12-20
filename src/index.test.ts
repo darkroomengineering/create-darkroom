@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import {
   decodePathList,
+  isSafeRelativePath,
   parseArgs,
   personalizePackageJson,
   setupFailureMessage,
@@ -508,6 +509,66 @@ describe('snapshotTree', () => {
     expect(result.stdout.trim()).toMatch(SNAPSHOT_FORMAT)
   })
 
+  describe('a directory named U+FEFF followed by ".."', () => {
+    // The decoder only drops a BOM at the start of the whole listing, so the
+    // BOM path has to be the first entry: this repo holds nothing else.
+    let bomRepo: string
+    let sentinel: string
+    const name = `bom-sentinel-${process.pid}.txt`
+
+    beforeEach(() => {
+      bomRepo = mkdtempSync(join(tmpdir(), 'create-darkroom-bom-'))
+      git(bomRepo, 'init', '--quiet')
+      // The clone's parent holds a file with the same name as the one inside
+      // the BOM directory. A decoder that drops the BOM turns
+      // "\uFEFF../name" into "../name", which is exactly this file.
+      sentinel = join(bomRepo, '..', name)
+      writeFileSync(sentinel, 'outside v1\n')
+      mkdirSync(join(bomRepo, '\uFEFF..'))
+      writeFileSync(join(bomRepo, '\uFEFF..', name), 'inside v1\n')
+    })
+
+    afterEach(() => {
+      rmSync(sentinel, { force: true })
+      rmSync(bomRepo, { recursive: true, force: true })
+    })
+
+    test('git lists the BOM path as the first entry', () => {
+      const listed = spawnSync('git', ['ls-files', '-z', '--others'], {
+        cwd: bomRepo,
+      }).stdout
+      expect(listed.subarray(0, 3)).toEqual(Buffer.from([0xef, 0xbb, 0xbf]))
+    })
+
+    test('the in-clone file is fingerprinted', () => {
+      const before = snap(bomRepo)
+      writeFileSync(join(bomRepo, '\uFEFF..', name), 'inside v2\n')
+      expect(snap(bomRepo)).not.toBe(before)
+    })
+
+    test('the file outside the clone is never read', () => {
+      const before = snap(bomRepo)
+      writeFileSync(sentinel, 'outside v2\n')
+      expect(snap(bomRepo)).toBe(before)
+    })
+  })
+
+  describe('symlink targets', () => {
+    function targetSnapshot(bytes: number[]): string {
+      const link = join(projectPath, 'bytelink')
+      rmSync(link, { force: true })
+      symlinkSync(Buffer.from(bytes) as unknown as string, link)
+      return snap()
+    }
+
+    test('that differ only in invalid UTF-8 bytes fingerprint differently', () => {
+      // 0xff and 0xfe both decode to U+FFFD, so a text readlink merges them.
+      const one = targetSnapshot([0x61, 0xff])
+      const two = targetSnapshot([0x61, 0xfe])
+      expect(two).not.toBe(one)
+    })
+  })
+
   test('works in a repository with no commits and no index file yet', () => {
     expect(existsSync(join(projectPath, '.git', 'index'))).toBe(false)
     snap()
@@ -561,6 +622,48 @@ describe('decodePathList', () => {
       expect(() => decodePathList(Uint8Array.from(bytes))).toThrow()
     },
   )
+})
+
+describe('decodePathList and BOM handling', () => {
+  test('keeps a leading U+FEFF byte-exact', () => {
+    const bytes = Buffer.concat([
+      Buffer.from([0xef, 0xbb, 0xbf]),
+      Buffer.from('../x\0'),
+    ])
+    const [path] = decodePathList(bytes)
+    expect(path).toBe('\uFEFF../x')
+    expect(path).not.toBe('../x')
+    expect(isSafeRelativePath(path as string)).toBe(true)
+  })
+})
+
+describe('isSafeRelativePath', () => {
+  test.each([
+    'a',
+    'a/b',
+    'dir/caf\u00e9.txt',
+    '.env',
+    '..foo',
+    'a/.b',
+    '\uFEFF../x',
+  ])('accepts %s', (path) => {
+    expect(isSafeRelativePath(path)).toBe(true)
+  })
+
+  test.each([
+    '../a',
+    'a/../b',
+    '/abs',
+    'a//b',
+    './a',
+    'a/.',
+    'a/..',
+    '..',
+    '.',
+    '',
+  ])('rejects %j', (path) => {
+    expect(isSafeRelativePath(path)).toBe(false)
+  })
 })
 
 describe('setupFailureMessage', () => {
