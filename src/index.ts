@@ -26,11 +26,13 @@
 import { spawnSync } from 'node:child_process'
 import {
   existsSync,
+  mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as p from '@clack/prompts'
@@ -226,6 +228,45 @@ function removeStarterOnlyPaths(projectPath: string): void {
   }
 }
 
+/**
+ * Fingerprint the project's working tree as a git tree hash, or undefined when
+ * git cannot produce one. The hash comes from a throwaway index, so the repo's
+ * real index and HEAD are untouched, and it covers file contents, untracked
+ * files and deletions. `git status` would miss a file that setup edits while it
+ * already shows as modified, which is every file the scaffold touched earlier.
+ */
+export function snapshotTree(projectPath: string): string | undefined {
+  const indexDir = mkdtempSync(join(tmpdir(), 'create-darkroom-index-'))
+  const options = {
+    cwd: projectPath,
+    encoding: 'utf8',
+    env: { ...process.env, GIT_INDEX_FILE: join(indexDir, 'index') },
+  } as const
+  try {
+    if (spawnSync('git', ['add', '-A'], options).status !== 0) return undefined
+    const tree = spawnSync('git', ['write-tree'], options)
+    return tree.status === 0 ? tree.stdout.trim() : undefined
+  } finally {
+    rmSync(indexDir, { recursive: true, force: true })
+  }
+}
+
+/**
+ * Explain a failed `setup:project`. The tree is only known to be untouched when
+ * both snapshots exist and match; a missing snapshot counts as changed, because
+ * telling someone to re-run over a half-applied setup is the worse mistake.
+ */
+export function setupFailureMessage(
+  before: string | undefined,
+  after: string | undefined,
+  directory: string,
+): string {
+  if (before !== undefined && before === after) {
+    return `setup:project failed before changing any files. Re-run \`bun run setup:project\` in ${directory}`
+  }
+  return `setup:project failed after changing files in ${directory}. Follow the recovery steps it printed above before re-running it`
+}
+
 async function main(): Promise<void> {
   let args: Args
   try {
@@ -308,8 +349,9 @@ async function main(): Promise<void> {
     if (args.keep !== undefined) setupArgs.push('--keep', args.keep)
     if (args.cleanHomepage) setupArgs.push('--clean-homepage')
 
+    const before = snapshotTree(projectPath)
     if (!run('bun', setupArgs, projectPath)) {
-      fail('setup:project failed — the clone is intact, re-run it manually')
+      fail(setupFailureMessage(before, snapshotTree(projectPath), name))
     }
   } else if (starter.hasSetup) {
     p.log.info('Skipping integration setup — run `bun run setup:project` later')

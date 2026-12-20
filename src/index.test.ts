@@ -1,8 +1,20 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { parseArgs, personalizePackageJson } from './index.js'
+import {
+  parseArgs,
+  personalizePackageJson,
+  setupFailureMessage,
+  snapshotTree,
+} from './index.js'
 
 describe('parseArgs', () => {
   test('defaults with no arguments', () => {
@@ -158,4 +170,120 @@ describe('personalizePackageJson', () => {
       expect(readFileSync(pkgPath, 'utf8')).toBe(contents)
     },
   )
+})
+
+describe('snapshotTree', () => {
+  let projectPath: string
+
+  beforeEach(() => {
+    projectPath = mkdtempSync(join(tmpdir(), 'create-darkroom-snapshot-'))
+    spawnSync('git', ['init', '--quiet'], { cwd: projectPath })
+    writeFileSync(join(projectPath, '.gitignore'), 'node_modules/\n')
+    writeFileSync(join(projectPath, 'package.json'), '{}\n')
+    writeFileSync(join(projectPath, 'keep.txt'), 'keep\n')
+  })
+
+  afterEach(() => {
+    rmSync(projectPath, { recursive: true, force: true })
+  })
+
+  test('is stable while nothing changes', () => {
+    const first = snapshotTree(projectPath)
+    expect(first).toMatch(/^[0-9a-f]{40,64}$/)
+    expect(snapshotTree(projectPath)).toBe(first)
+  })
+
+  test('leaves the repo index untouched', () => {
+    snapshotTree(projectPath)
+    const staged = spawnSync('git', ['diff', '--cached', '--name-only'], {
+      cwd: projectPath,
+      encoding: 'utf8',
+    })
+    expect(staged.stdout).toBe('')
+  })
+
+  test('ignores gitignored files', () => {
+    const before = snapshotTree(projectPath)
+    mkdirSync(join(projectPath, 'node_modules'))
+    writeFileSync(join(projectPath, 'node_modules', 'dep.js'), 'x')
+    expect(snapshotTree(projectPath)).toBe(before)
+  })
+
+  const mutations: [label: string, mutate: (dir: string) => void][] = [
+    [
+      'an edited file',
+      (dir) => writeFileSync(join(dir, 'keep.txt'), 'edited\n'),
+    ],
+    ['a deleted file', (dir) => rmSync(join(dir, 'keep.txt'))],
+    [
+      'a new untracked file',
+      (dir) => writeFileSync(join(dir, 'new.txt'), 'new'),
+    ],
+  ]
+
+  test.each(mutations)('changes after %s', (_label, mutate) => {
+    const before = snapshotTree(projectPath)
+    mutate(projectPath)
+    expect(snapshotTree(projectPath)).not.toBe(before)
+  })
+
+  test('changes when a file that already differs from HEAD is edited again', () => {
+    spawnSync('git', ['add', '-A'], { cwd: projectPath })
+    spawnSync(
+      'git',
+      [
+        '-c',
+        'user.name=t',
+        '-c',
+        'user.email=t@example.com',
+        'commit',
+        '-q',
+        '-m',
+        'init',
+        '--no-gpg-sign',
+      ],
+      { cwd: projectPath },
+    )
+    writeFileSync(join(projectPath, 'package.json'), '{"name":"a"}\n')
+    const before = snapshotTree(projectPath)
+    writeFileSync(join(projectPath, 'package.json'), '{"name":"b"}\n')
+    expect(snapshotTree(projectPath)).not.toBe(before)
+  })
+
+  test('is undefined outside a git repository', () => {
+    const outside = mkdtempSync(join(tmpdir(), 'create-darkroom-nogit-'))
+    try {
+      expect(snapshotTree(outside)).toBeUndefined()
+    } finally {
+      rmSync(outside, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('setupFailureMessage', () => {
+  test('says no files changed when the snapshots match', () => {
+    const message = setupFailureMessage('abc', 'abc', 'my-project')
+    expect(message).toBe(
+      'setup:project failed before changing any files. Re-run `bun run setup:project` in my-project',
+    )
+    expect(message).not.toContain('intact')
+  })
+
+  test('points at the printed recovery steps when the snapshots differ', () => {
+    const message = setupFailureMessage('abc', 'def', 'my-project')
+    expect(message).toBe(
+      'setup:project failed after changing files in my-project. Follow the recovery steps it printed above before re-running it',
+    )
+    expect(message).not.toContain('intact')
+  })
+
+  test.each([
+    [undefined, 'abc'],
+    ['abc', undefined],
+    [undefined, undefined],
+  ])('treats a missing snapshot (%s, %s) as changed', (before, after) => {
+    expect(setupFailureMessage(before, after, 'my-project')).toContain(
+      'after changing files',
+    )
+  })
 })
