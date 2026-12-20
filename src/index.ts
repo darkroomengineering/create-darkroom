@@ -24,14 +24,24 @@
  */
 
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
+  closeSync,
+  constants,
   existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
   readFileSync,
+  readlinkSync,
+  readSync,
   realpathSync,
   rmSync,
+  type Stats,
+  statSync,
   writeFileSync,
 } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as p from '@clack/prompts'
 import pc from 'picocolors'
@@ -226,6 +236,309 @@ function removeStarterOnlyPaths(projectPath: string): void {
   }
 }
 
+/** Bytes read per chunk while hashing a file. */
+const HASH_CHUNK = 1024 * 1024
+const GIT_TIMEOUT_MS = 30_000
+
+/**
+ * Open for reading without following a final symlink and without blocking on a
+ * FIFO that was swapped in after the `lstat`, require a regular file, then
+ * check again that the parent still resolves inside the clone and that the
+ * path still names the file that was opened.
+ *
+ * SHORTCUT: Node and Bun have no `openat`, so the descriptor cannot be walked
+ * from the clone root one component at a time. The recheck narrows the window
+ * between the parent check and the read, it does not close it: a process that
+ * swaps a parent directory to a symlink and back between the two checks still
+ * gets one read through. Ceiling: the file is hashed, never printed or kept,
+ * and the only output is "changed or unchanged". Upgrade when Bun or Node
+ * exposes `openat` or `O_RESOLVE_BENEATH`, then open each component from a
+ * descriptor on the clone root and drop `parentIsInsideClone`.
+ */
+function hashFile(path: string): string {
+  const hash = createHash('sha256')
+  const buffer = Buffer.allocUnsafe(HASH_CHUNK)
+  const flags =
+    constants.O_RDONLY |
+    (constants.O_NOFOLLOW ?? 0) |
+    (constants.O_NONBLOCK ?? 0)
+  const fd = openSync(path, flags)
+  try {
+    const opened = fstatSync(fd)
+    if (!opened.isFile()) throw new Error(`Not a regular file: ${path}`)
+    const parent = dirname(path)
+    if (realpathSync(parent) !== parent) {
+      throw new Error(`Parent moved while opening: ${path}`)
+    }
+    const named = lstatSync(path)
+    if (named.dev !== opened.dev || named.ino !== opened.ino) {
+      throw new Error(`File replaced while opening: ${path}`)
+    }
+    for (;;) {
+      const read = readSync(fd, buffer, 0, HASH_CHUNK, null)
+      if (read === 0) break
+      hash.update(buffer.subarray(0, read))
+    }
+  } finally {
+    closeSync(fd)
+  }
+  return hash.digest('hex')
+}
+
+/**
+ * Decode `git ls-files -z` output into paths. The decoder is strict: lossy
+ * decoding would map different invalid byte sequences to the same replacement
+ * characters and merge distinct paths, so one invalid path throws. It keeps a
+ * leading U+FEFF (`ignoreBOM`): by default the decoder drops it, which would
+ * turn a real directory named "\uFEFF.." into "..".
+ */
+export function decodePathList(output: Uint8Array): string[] {
+  const text = new TextDecoder('utf-8', {
+    fatal: true,
+    ignoreBOM: true,
+  }).decode(output)
+  return text.split('\0').filter((entry) => entry !== '')
+}
+
+/**
+ * A listed path must stay a plain relative path under the clone: not empty, not
+ * absolute, and no empty, "." or ".." component. `join` would otherwise
+ * normalize such a path to somewhere outside the clone.
+ */
+export function isSafeRelativePath(path: string): boolean {
+  if (path === '' || path.startsWith('/') || isAbsolute(path)) return false
+  return path
+    .split('/')
+    .every((part) => part !== '' && part !== '.' && part !== '..')
+}
+
+/**
+ * Whether the directory that holds `relativePath` can be read without crossing
+ * a symlink: its real path must equal its lexical path under the clone's real
+ * path. `lstat` only guards the final component, so a tracked directory that
+ * became a symlink would otherwise let a listed child be read from outside the
+ * clone. A parent that is gone means the file is missing, not an error. Results
+ * are cached per directory. A symlinked ancestor throws, which makes the whole
+ * snapshot undefined: the CLI cannot tell what setup did there.
+ */
+function parentIsInsideClone(
+  realRoot: string,
+  relativePath: string,
+  cache: Map<string, boolean>,
+): boolean {
+  const directory = dirname(relativePath)
+  const cached = cache.get(directory)
+  if (cached !== undefined) return cached
+  const lexical = join(realRoot, directory)
+  let present: boolean
+  try {
+    if (realpathSync(lexical) !== lexical) {
+      throw new Error(`Symlinked ancestor for ${relativePath}`)
+    }
+    present = true
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error
+    present = false
+  }
+  cache.set(directory, present)
+  return present
+}
+
+/**
+ * One path's contribution to the fingerprint: raw bytes plus the permission
+ * bits for a file, the link's own target bytes for a symlink (never the file it
+ * points to), a fixed marker for a missing path or a directory (a nested
+ * repository), and the bare type for a FIFO, socket or device, which is never
+ * opened. Only a missing path is tolerated; any other failure throws.
+ */
+function fingerprintEntry(
+  realRoot: string,
+  relativePath: string,
+  cache: Map<string, boolean>,
+): string {
+  if (!parentIsInsideClone(realRoot, relativePath, cache)) return 'missing'
+  const path = join(realRoot, relativePath)
+  let stat: Stats
+  try {
+    stat = lstatSync(path)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    // ENOTDIR: an ancestor that was a directory is now a file.
+    if (code === 'ENOENT' || code === 'ENOTDIR') return 'missing'
+    throw error
+  }
+  if (stat.isSymbolicLink()) {
+    // Raw bytes: UTF-8 decoding would merge targets that differ in invalid bytes.
+    return `link:${readlinkSync(path, { encoding: 'buffer' }).toString('hex')}`
+  }
+  if (stat.isFile()) {
+    return `file:${(stat.mode & 0o7777).toString(8)}:${hashFile(path)}`
+  }
+  if (stat.isDirectory()) return 'dir'
+  if (stat.isFIFO()) return 'fifo'
+  if (stat.isSocket()) return 'socket'
+  if (stat.isCharacterDevice()) return 'char-device'
+  if (stat.isBlockDevice()) return 'block-device'
+  return 'other'
+}
+
+/**
+ * Fingerprint the project's working tree, or undefined when it cannot be read.
+ * It covers every tracked file, every untracked file and every ignored file (a
+ * dotenv file, for example), so a deletion, an edit, a new file, a permission
+ * change or a symlink retarget all change it. Ignored directories
+ * (`node_modules`, `.next`) are left out so the walk stays cheap. `git status`
+ * would miss a file that setup edits while it already shows as modified, which
+ * is every file the scaffold touched earlier.
+ *
+ * Git only lists the paths (`ls-files`); it never stages, hashes or writes
+ * anything, so no clean filter (Git LFS, `filter.<name>.clean`) runs and
+ * nothing lands in `.git`. File contents are hashed here from the raw bytes,
+ * and only regular files are opened.
+ *
+ * Never throws: setup must still run, and its own failure must stay visible,
+ * so any error here (a non-UTF-8 path, a symlinked ancestor, an unreadable
+ * file) yields undefined, which callers report as "unknown".
+ */
+export function snapshotTree(
+  projectPath: string,
+  timeoutMs = GIT_TIMEOUT_MS,
+): string | undefined {
+  return createSnapshotter(projectPath, timeoutMs)()
+}
+
+/** Where the project root was when the snapshotter was created. */
+interface RootIdentity {
+  path: string
+  dev: number
+  ino: number
+}
+
+function captureRoot(projectPath: string): RootIdentity | undefined {
+  try {
+    const { dev, ino } = statSync(projectPath)
+    return { path: realpathSync(projectPath), dev, ino }
+  } catch {
+    return undefined
+  }
+}
+
+function rootIsUnchanged(projectPath: string, root: RootIdentity): boolean {
+  const now = captureRoot(projectPath)
+  return (
+    now !== undefined &&
+    now.path === root.path &&
+    now.dev === root.dev &&
+    now.ino === root.ino
+  )
+}
+
+/**
+ * Pin the project root now and return a function that snapshots it. Setup may
+ * replace the clone with a symlink to another repository; every snapshot from
+ * the returned function checks the root still has the captured canonical path,
+ * device and inode, and is undefined otherwise, so two snapshots never compare
+ * unrelated trees. A root that cannot be captured makes every snapshot
+ * undefined.
+ *
+ * Both git calls have a timeout: git reads ignore rules before any of the
+ * non-blocking opens below apply, so a FIFO left at `.gitignore` would
+ * otherwise block it forever. A timeout kills git and yields undefined.
+ */
+export function createSnapshotter(
+  projectPath: string,
+  timeoutMs = GIT_TIMEOUT_MS,
+): () => string | undefined {
+  const root = captureRoot(projectPath)
+  return () => {
+    if (root === undefined) return undefined
+    try {
+      if (!rootIsUnchanged(projectPath, root)) return undefined
+      return fingerprintTree(projectPath, root, timeoutMs)
+    } catch {
+      return undefined
+    }
+  }
+}
+
+function fingerprintTree(
+  projectPath: string,
+  root: RootIdentity,
+  timeoutMs: number,
+): string | undefined {
+  const list = (...args: string[]): string[] => {
+    const result = spawnSync('git', ['ls-files', '-z', ...args], {
+      cwd: projectPath,
+      maxBuffer: 256 * 1024 * 1024,
+      timeout: timeoutMs,
+      killSignal: 'SIGKILL',
+    })
+    // A timeout sets `error` and leaves `status` null.
+    if (result.error !== undefined || result.status !== 0) {
+      throw new Error('git ls-files failed')
+    }
+    // `ls-files --others` warns about a directory it cannot open and still
+    // exits 0, which would leave the same files out of both snapshots.
+    if (result.stderr.length > 0) {
+      throw new Error(`git ls-files warned: ${result.stderr.toString()}`)
+    }
+    return decodePathList(result.stdout)
+  }
+
+  // Ignored directories come back as one entry ending in "/"; skip them.
+  const ignored = list(
+    '--others',
+    '--ignored',
+    '--exclude-standard',
+    '--directory',
+  ).filter((entry) => !entry.endsWith('/'))
+  const paths = new Set([
+    ...list('--cached'),
+    // A nested repository is listed as one entry ending in "/".
+    ...list('--others', '--exclude-standard').map((entry) =>
+      entry.endsWith('/') ? entry.slice(0, -1) : entry,
+    ),
+    ...ignored,
+  ])
+
+  for (const path of paths) {
+    if (!isSafeRelativePath(path)) throw new Error(`Unsafe path: ${path}`)
+  }
+
+  // The listing ran in whatever `projectPath` resolved to then; make sure that
+  // was still the pinned root before any file is read.
+  if (!rootIsUnchanged(projectPath, root)) return undefined
+
+  const cache = new Map<string, boolean>()
+  const fingerprint = createHash('sha256')
+  for (const path of [...paths].sort()) {
+    fingerprint.update(`${path}\0${fingerprintEntry(root.path, path, cache)}\0`)
+  }
+  return fingerprint.digest('hex')
+}
+
+/**
+ * Explain a failed `setup:project`. Matching snapshots prove less than "nothing
+ * changed": ignored directories are not walked and git's clean filters can make
+ * different contents hash the same. So the unchanged message only says what was
+ * checked. Setup may also have crashed or failed to start before printing any
+ * recovery steps, so every message points at them conditionally.
+ */
+export function setupFailureMessage(
+  before: string | undefined,
+  after: string | undefined,
+  directory: string,
+): string {
+  if (before === undefined || after === undefined) {
+    return `setup:project failed and create-darkroom could not tell whether it changed files in ${directory}. Check \`git status\` and any recovery steps printed above before re-running it`
+  }
+  if (before === after) {
+    return `setup:project failed. create-darkroom detected no changes in the files it checked. Follow any recovery steps printed above before re-running \`bun run setup:project\` in ${directory}`
+  }
+  return `setup:project failed after changing files in ${directory}. Follow any recovery steps printed above before re-running it`
+}
+
 async function main(): Promise<void> {
   let args: Args
   try {
@@ -308,8 +621,10 @@ async function main(): Promise<void> {
     if (args.keep !== undefined) setupArgs.push('--keep', args.keep)
     if (args.cleanHomepage) setupArgs.push('--clean-homepage')
 
+    const snapshot = createSnapshotter(projectPath)
+    const before = snapshot()
     if (!run('bun', setupArgs, projectPath)) {
-      fail('setup:project failed — the clone is intact, re-run it manually')
+      fail(setupFailureMessage(before, snapshot(), name))
     }
   } else if (starter.hasSetup) {
     p.log.info('Skipping integration setup — run `bun run setup:project` later')
