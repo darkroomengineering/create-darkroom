@@ -27,7 +27,9 @@ import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   closeSync,
+  constants,
   existsSync,
+  fstatSync,
   lstatSync,
   openSync,
   readFileSync,
@@ -38,7 +40,7 @@ import {
   type Stats,
   writeFileSync,
 } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as p from '@clack/prompts'
 import pc from 'picocolors'
@@ -236,11 +238,20 @@ function removeStarterOnlyPaths(projectPath: string): void {
 /** Bytes read per chunk while hashing a file. */
 const HASH_CHUNK = 1024 * 1024
 
+/**
+ * Open for reading without following a final symlink and without blocking on a
+ * FIFO that was swapped in after the `lstat`, then require a regular file.
+ */
 function hashFile(path: string): string {
   const hash = createHash('sha256')
   const buffer = Buffer.allocUnsafe(HASH_CHUNK)
-  const fd = openSync(path, 'r')
+  const flags =
+    constants.O_RDONLY |
+    (constants.O_NOFOLLOW ?? 0) |
+    (constants.O_NONBLOCK ?? 0)
+  const fd = openSync(path, flags)
   try {
+    if (!fstatSync(fd).isFile()) throw new Error(`Not a regular file: ${path}`)
     for (;;) {
       const read = readSync(fd, buffer, 0, HASH_CHUNK, null)
       if (read === 0) break
@@ -253,52 +264,110 @@ function hashFile(path: string): string {
 }
 
 /**
- * One path's contribution to the fingerprint: raw bytes plus the executable
- * bit for a file, the link's own target text for a symlink (never the file it
- * points to), and a fixed marker for a missing path or a directory (a nested
- * repository). Only a missing path is tolerated; any other failure throws.
+ * Decode `git ls-files -z` output into paths. The decoder is strict: lossy
+ * decoding would map different invalid byte sequences to the same replacement
+ * characters and merge distinct paths, so one invalid path throws.
  */
-function fingerprintEntry(path: string): string {
+export function decodePathList(output: Uint8Array): string[] {
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(output)
+  return text.split('\0').filter((entry) => entry !== '')
+}
+
+/**
+ * Whether the directory that holds `relativePath` can be read without crossing
+ * a symlink: its real path must equal its lexical path under the clone's real
+ * path. `lstat` only guards the final component, so a tracked directory that
+ * became a symlink would otherwise let a listed child be read from outside the
+ * clone. A parent that is gone means the file is missing, not an error. Results
+ * are cached per directory. A symlinked ancestor throws, which makes the whole
+ * snapshot undefined: the CLI cannot tell what setup did there.
+ */
+function parentIsInsideClone(
+  realRoot: string,
+  relativePath: string,
+  cache: Map<string, boolean>,
+): boolean {
+  const directory = dirname(relativePath)
+  const cached = cache.get(directory)
+  if (cached !== undefined) return cached
+  const lexical = join(realRoot, directory)
+  let present: boolean
+  try {
+    if (realpathSync(lexical) !== lexical) {
+      throw new Error(`Symlinked ancestor for ${relativePath}`)
+    }
+    present = true
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error
+    present = false
+  }
+  cache.set(directory, present)
+  return present
+}
+
+/**
+ * One path's contribution to the fingerprint: raw bytes plus the permission
+ * bits for a file, the link's own target text for a symlink (never the file it
+ * points to), a fixed marker for a missing path or a directory (a nested
+ * repository), and the bare type for a FIFO, socket or device, which is never
+ * opened. Only a missing path is tolerated; any other failure throws.
+ */
+function fingerprintEntry(
+  realRoot: string,
+  relativePath: string,
+  cache: Map<string, boolean>,
+): string {
+  if (!parentIsInsideClone(realRoot, relativePath, cache)) return 'missing'
+  const path = join(realRoot, relativePath)
   let stat: Stats
   try {
     stat = lstatSync(path)
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'missing'
+    const code = (error as NodeJS.ErrnoException).code
+    // ENOTDIR: an ancestor that was a directory is now a file.
+    if (code === 'ENOENT' || code === 'ENOTDIR') return 'missing'
     throw error
   }
   if (stat.isSymbolicLink()) return `link:${readlinkSync(path)}`
   if (stat.isFile()) {
-    return `file:${stat.mode & 0o111 ? 'x' : '-'}:${hashFile(path)}`
+    return `file:${(stat.mode & 0o777).toString(8)}:${hashFile(path)}`
   }
-  return stat.isDirectory() ? 'dir' : 'other'
+  if (stat.isDirectory()) return 'dir'
+  if (stat.isFIFO()) return 'fifo'
+  if (stat.isSocket()) return 'socket'
+  if (stat.isCharacterDevice()) return 'char-device'
+  if (stat.isBlockDevice()) return 'block-device'
+  return 'other'
 }
 
 /**
  * Fingerprint the project's working tree, or undefined when it cannot be read.
  * It covers every tracked file, every untracked file and every ignored file (a
- * dotenv file, for example), so a deletion, an edit, a new file, a mode change
- * or a symlink retarget all change it. Ignored directories (`node_modules`,
- * `.next`) are left out so the walk stays cheap. `git status` would miss a file
- * that setup edits while it already shows as modified, which is every file the
- * scaffold touched earlier.
+ * dotenv file, for example), so a deletion, an edit, a new file, a permission
+ * change or a symlink retarget all change it. Ignored directories
+ * (`node_modules`, `.next`) are left out so the walk stays cheap. `git status`
+ * would miss a file that setup edits while it already shows as modified, which
+ * is every file the scaffold touched earlier.
  *
  * Git only lists the paths (`ls-files`); it never stages, hashes or writes
  * anything, so no clean filter (Git LFS, `filter.<name>.clean`) runs and
- * nothing lands in `.git`. File contents are hashed here from the raw bytes.
+ * nothing lands in `.git`. File contents are hashed here from the raw bytes,
+ * and only regular files are opened.
  *
  * Never throws: setup must still run, and its own failure must stay visible,
- * so any error here yields undefined, which callers report as "unknown".
+ * so any error here (a non-UTF-8 path, a symlinked ancestor, an unreadable
+ * file) yields undefined, which callers report as "unknown".
  */
 export function snapshotTree(projectPath: string): string | undefined {
   try {
     const list = (...args: string[]): string[] => {
       const result = spawnSync('git', ['ls-files', '-z', ...args], {
         cwd: projectPath,
-        encoding: 'utf8',
         maxBuffer: 256 * 1024 * 1024,
       })
       if (result.status !== 0) throw new Error('git ls-files failed')
-      return result.stdout.split('\0').filter((entry) => entry !== '')
+      return decodePathList(result.stdout)
     }
 
     // Ignored directories come back as one entry ending in "/"; skip them.
@@ -314,10 +383,12 @@ export function snapshotTree(projectPath: string): string | undefined {
       ...ignored,
     ])
 
+    const realRoot = realpathSync(projectPath)
+    const cache = new Map<string, boolean>()
     const fingerprint = createHash('sha256')
     for (const path of [...paths].sort()) {
       fingerprint.update(
-        `${path}\0${fingerprintEntry(join(projectPath, path))}\0`,
+        `${path}\0${fingerprintEntry(realRoot, path, cache)}\0`,
       )
     }
     return fingerprint.digest('hex')

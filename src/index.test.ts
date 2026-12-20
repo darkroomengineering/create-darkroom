@@ -11,8 +11,9 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import {
+  decodePathList,
   parseArgs,
   personalizePackageJson,
   setupFailureMessage,
@@ -201,6 +202,22 @@ describe('snapshotTree', () => {
     return [before, snap()]
   }
 
+  /** Run `snapshotTree` in a child process so a blocking read fails the test instead of hanging it. */
+  function snapshotInChild(dir: string) {
+    return spawnSync(
+      process.execPath,
+      [
+        '-e',
+        `import { snapshotTree } from ${JSON.stringify(resolve(import.meta.dir, 'index.ts'))}; console.log(String(snapshotTree(process.env.SNAPSHOT_DIR)))`,
+      ],
+      {
+        env: { ...process.env, SNAPSHOT_DIR: dir },
+        encoding: 'utf8',
+        timeout: 10_000,
+      },
+    )
+  }
+
   beforeEach(() => {
     projectPath = mkdtempSync(join(tmpdir(), 'create-darkroom-snapshot-'))
     git(projectPath, 'init', '--quiet')
@@ -352,6 +369,7 @@ describe('snapshotTree', () => {
         (dir) => writeFileSync(join(dir, 'new.txt'), 'new'),
       ],
       ['a mode change', (dir) => chmodSync(join(dir, 'keep.txt'), 0o755)],
+      ['a permission change', (dir) => chmodSync(join(dir, 'keep.txt'), 0o600)],
     ]
 
     test.each(mutations)('%s', (_label, mutate) => {
@@ -416,6 +434,80 @@ describe('snapshotTree', () => {
     })
   })
 
+  describe('does not read through a symlinked ancestor', () => {
+    let outside: string
+
+    beforeEach(() => {
+      outside = mkdtempSync(join(tmpdir(), 'create-darkroom-outside-'))
+      mkdirSync(join(projectPath, 'sub'))
+      writeFileSync(join(projectPath, 'sub', 'a.txt'), 'inside\n')
+      commitAll()
+    })
+
+    afterEach(() => {
+      rmSync(outside, { recursive: true, force: true })
+    })
+
+    test('a tracked directory replaced by a symlink gives undefined', () => {
+      writeFileSync(join(outside, 'a.txt'), 'outside\n')
+      rmSync(join(projectPath, 'sub'), { recursive: true })
+      symlinkSync(outside, join(projectPath, 'sub'))
+      expect(git(projectPath, 'ls-files', 'sub/a.txt').trim()).toBe('sub/a.txt')
+      expect(snapshotTree(projectPath)).toBeUndefined()
+    })
+
+    test('nothing outside the clone is opened (a FIFO there would block)', () => {
+      expect(spawnSync('mkfifo', [join(outside, 'a.txt')]).status).toBe(0)
+      rmSync(join(projectPath, 'sub'), { recursive: true })
+      symlinkSync(outside, join(projectPath, 'sub'))
+      const result = snapshotInChild(projectPath)
+      expect(result.error).toBeUndefined()
+      expect(result.status).toBe(0)
+      expect(result.stdout.trim()).toBe('undefined')
+    })
+
+    test('a deeper symlinked ancestor is caught too', () => {
+      mkdirSync(join(projectPath, 'sub', 'deep'))
+      writeFileSync(join(projectPath, 'sub', 'deep', 'b.txt'), 'deep\n')
+      git(projectPath, 'add', '-A')
+      rmSync(join(projectPath, 'sub', 'deep'), { recursive: true })
+      symlinkSync(outside, join(projectPath, 'sub', 'deep'))
+      expect(snapshotTree(projectPath)).toBeUndefined()
+    })
+
+    test('a removed tracked directory is just missing files', () => {
+      const [before, after] = around(() =>
+        rmSync(join(projectPath, 'sub'), { recursive: true }),
+      )
+      expect(after).not.toBe(before)
+    })
+
+    test('a tracked directory replaced by a file is just missing files', () => {
+      const [before, after] = around(() => {
+        rmSync(join(projectPath, 'sub'), { recursive: true })
+        writeFileSync(join(projectPath, 'sub'), 'now a file\n')
+      })
+      expect(after).not.toBe(before)
+    })
+
+    test('a symlinked project root is fine', () => {
+      const link = join(outside, 'clone-link')
+      symlinkSync(projectPath, link)
+      expect(snap(link)).toBe(snap())
+    })
+  })
+
+  test('a tracked file replaced by a FIFO is recorded, not opened', () => {
+    // Git never lists an untracked FIFO, so it has to replace a tracked file.
+    commitAll()
+    rmSync(join(projectPath, 'keep.txt'))
+    expect(spawnSync('mkfifo', [join(projectPath, 'keep.txt')]).status).toBe(0)
+    const result = snapshotInChild(projectPath)
+    expect(result.error).toBeUndefined()
+    expect(result.status).toBe(0)
+    expect(result.stdout.trim()).toMatch(SNAPSHOT_FORMAT)
+  })
+
   test('works in a repository with no commits and no index file yet', () => {
     expect(existsSync(join(projectPath, '.git', 'index'))).toBe(false)
     snap()
@@ -445,6 +537,30 @@ describe('snapshotTree', () => {
       rmSync(outside, { recursive: true, force: true })
     }
   })
+})
+
+describe('decodePathList', () => {
+  test('splits NUL-separated paths and keeps non-ASCII ones', () => {
+    expect(decodePathList(Buffer.from('a.txt\0dir/caf\u00e9.txt\0'))).toEqual([
+      'a.txt',
+      'dir/caf\u00e9.txt',
+    ])
+  })
+
+  test('is empty for empty output', () => {
+    expect(decodePathList(Buffer.alloc(0))).toEqual([])
+  })
+
+  test.each([
+    ['a lone continuation byte', [0x61, 0x80, 0x00]],
+    ['an invalid start byte', [0x61, 0xff, 0x00]],
+    ['a truncated multi-byte sequence', [0x61, 0xe2, 0x82, 0x00]],
+  ])(
+    'throws on %s instead of merging paths through a replacement character',
+    (_label, bytes) => {
+      expect(() => decodePathList(Uint8Array.from(bytes))).toThrow()
+    },
+  )
 })
 
 describe('setupFailureMessage', () => {
