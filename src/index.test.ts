@@ -384,18 +384,18 @@ describe('snapshotTree', () => {
 })
 
 describe('setupFailureMessage', () => {
-  test('says no files changed when the snapshots match', () => {
+  test('reports only what was checked when the snapshots match', () => {
     const message = setupFailureMessage('abc', 'abc', 'my-project')
     expect(message).toBe(
-      'setup:project failed before changing any files. Re-run `bun run setup:project` in my-project',
+      'setup:project failed. create-darkroom detected no changes in the files it checked. Follow any recovery steps printed above before re-running `bun run setup:project` in my-project',
     )
     expect(message).not.toContain('intact')
   })
 
-  test('points at the printed recovery steps when the snapshots differ', () => {
+  test('points at any printed recovery steps when the snapshots differ', () => {
     const message = setupFailureMessage('abc', 'def', 'my-project')
     expect(message).toBe(
-      'setup:project failed after changing files in my-project. Follow the recovery steps it printed above before re-running it',
+      'setup:project failed after changing files in my-project. Follow any recovery steps printed above before re-running it',
     )
     expect(message).not.toContain('intact')
   })
@@ -409,7 +409,7 @@ describe('setupFailureMessage', () => {
     (before, after) => {
       const message = setupFailureMessage(before, after, 'my-project')
       expect(message).toBe(
-        'setup:project failed and create-darkroom could not tell whether it changed files in my-project. Check `git status` and the recovery steps it printed above before re-running it',
+        'setup:project failed and create-darkroom could not tell whether it changed files in my-project. Check `git status` and any recovery steps printed above before re-running it',
       )
       expect(message).not.toContain('intact')
     },

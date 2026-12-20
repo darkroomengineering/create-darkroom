@@ -333,9 +333,11 @@ export function snapshotTree(projectPath: string): string | undefined {
 }
 
 /**
- * Explain a failed `setup:project`. "Unchanged" needs both snapshots to exist
- * and match. "Changed" needs both to exist and differ. If either is missing,
- * the CLI cannot say either way and does not claim recovery steps were printed.
+ * Explain a failed `setup:project`. Matching snapshots prove less than "nothing
+ * changed": ignored directories are not walked and git's clean filters can make
+ * different contents hash the same. So the unchanged message only says what was
+ * checked. Setup may also have crashed or failed to start before printing any
+ * recovery steps, so every message points at them conditionally.
  */
 export function setupFailureMessage(
   before: string | undefined,
@@ -343,12 +345,12 @@ export function setupFailureMessage(
   directory: string,
 ): string {
   if (before === undefined || after === undefined) {
-    return `setup:project failed and create-darkroom could not tell whether it changed files in ${directory}. Check \`git status\` and the recovery steps it printed above before re-running it`
+    return `setup:project failed and create-darkroom could not tell whether it changed files in ${directory}. Check \`git status\` and any recovery steps printed above before re-running it`
   }
   if (before === after) {
-    return `setup:project failed before changing any files. Re-run \`bun run setup:project\` in ${directory}`
+    return `setup:project failed. create-darkroom detected no changes in the files it checked. Follow any recovery steps printed above before re-running \`bun run setup:project\` in ${directory}`
   }
-  return `setup:project failed after changing files in ${directory}. Follow the recovery steps it printed above before re-running it`
+  return `setup:project failed after changing files in ${directory}. Follow any recovery steps printed above before re-running it`
 }
 
 async function main(): Promise<void> {
