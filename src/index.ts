@@ -24,17 +24,20 @@
  */
 
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
-  copyFileSync,
+  closeSync,
   existsSync,
-  mkdirSync,
-  mkdtempSync,
+  lstatSync,
+  openSync,
   readFileSync,
+  readlinkSync,
+  readSync,
   realpathSync,
   rmSync,
+  type Stats,
   writeFileSync,
 } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as p from '@clack/prompts'
@@ -230,105 +233,96 @@ function removeStarterOnlyPaths(projectPath: string): void {
   }
 }
 
+/** Bytes read per chunk while hashing a file. */
+const HASH_CHUNK = 1024 * 1024
+
+function hashFile(path: string): string {
+  const hash = createHash('sha256')
+  const buffer = Buffer.allocUnsafe(HASH_CHUNK)
+  const fd = openSync(path, 'r')
+  try {
+    for (;;) {
+      const read = readSync(fd, buffer, 0, HASH_CHUNK, null)
+      if (read === 0) break
+      hash.update(buffer.subarray(0, read))
+    }
+  } finally {
+    closeSync(fd)
+  }
+  return hash.digest('hex')
+}
+
 /**
- * Fingerprint the project's working tree as a git tree hash, or undefined when
- * git cannot produce one. It covers contents, untracked files, deletions and
- * ignored files (a dotenv file, for example); ignored directories
- * (`node_modules`, `.next`) are left out so the walk stays cheap. `git status`
- * would miss a file that setup edits while it already shows as modified, which
- * is every file the scaffold touched earlier.
+ * One path's contribution to the fingerprint: raw bytes plus the executable
+ * bit for a file, the link's own target text for a symlink (never the file it
+ * points to), and a fixed marker for a missing path or a directory (a nested
+ * repository). Only a missing path is tolerated; any other failure throws.
+ */
+function fingerprintEntry(path: string): string {
+  let stat: Stats
+  try {
+    stat = lstatSync(path)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'missing'
+    throw error
+  }
+  if (stat.isSymbolicLink()) return `link:${readlinkSync(path)}`
+  if (stat.isFile()) {
+    return `file:${stat.mode & 0o111 ? 'x' : '-'}:${hashFile(path)}`
+  }
+  return stat.isDirectory() ? 'dir' : 'other'
+}
+
+/**
+ * Fingerprint the project's working tree, or undefined when it cannot be read.
+ * It covers every tracked file, every untracked file and every ignored file (a
+ * dotenv file, for example), so a deletion, an edit, a new file, a mode change
+ * or a symlink retarget all change it. Ignored directories (`node_modules`,
+ * `.next`) are left out so the walk stays cheap. `git status` would miss a file
+ * that setup edits while it already shows as modified, which is every file the
+ * scaffold touched earlier.
  *
- * The clone is only read. The hash comes from a throwaway index seeded with a
- * copy of the real one (`git add -A` skips an ignored file only while it is
- * untracked, so tracked files stay covered even when a `.gitignore` rule
- * matches them) and a throwaway object directory that borrows the real objects
- * as alternates, so no blob of an untracked file lands in `.git/objects`.
+ * Git only lists the paths (`ls-files`); it never stages, hashes or writes
+ * anything, so no clean filter (Git LFS, `filter.<name>.clean`) runs and
+ * nothing lands in `.git`. File contents are hashed here from the raw bytes.
  *
  * Never throws: setup must still run, and its own failure must stay visible,
  * so any error here yields undefined, which callers report as "unknown".
  */
 export function snapshotTree(projectPath: string): string | undefined {
-  let scratch: string | undefined
   try {
-    scratch = mkdtempSync(join(tmpdir(), 'create-darkroom-snapshot-'))
-    const objects = join(scratch, 'objects')
-    mkdirSync(objects)
-    const scratchIndex = join(scratch, 'index')
-
-    const git = (
-      args: string[],
-      extraEnv: Record<string, string> = {},
-      input?: string,
-    ): string | undefined => {
-      const result = spawnSync('git', args, {
+    const list = (...args: string[]): string[] => {
+      const result = spawnSync('git', ['ls-files', '-z', ...args], {
         cwd: projectPath,
         encoding: 'utf8',
-        env: { ...process.env, ...extraEnv },
-        input,
         maxBuffer: 256 * 1024 * 1024,
       })
-      return result.status === 0 ? result.stdout : undefined
+      if (result.status !== 0) throw new Error('git ls-files failed')
+      return result.stdout.split('\0').filter((entry) => entry !== '')
     }
 
-    const gitPath = (name: string): string | undefined => {
-      const located = git(['rev-parse', '--git-path', name])
-      return located === undefined
-        ? undefined
-        : resolve(projectPath, located.trim())
-    }
-    const realIndex = gitPath('index')
-    const realObjects = gitPath('objects')
-    if (realIndex === undefined || realObjects === undefined) return undefined
-    // A repo with no staged files and no commits has no index file yet.
-    if (existsSync(realIndex)) copyFileSync(realIndex, scratchIndex)
+    // Ignored directories come back as one entry ending in "/"; skip them.
+    const ignored = list(
+      '--others',
+      '--ignored',
+      '--exclude-standard',
+      '--directory',
+    ).filter((entry) => !entry.endsWith('/'))
+    const paths = new Set([
+      ...list('--cached'),
+      ...list('--others', '--exclude-standard'),
+      ...ignored,
+    ])
 
-    const env = {
-      GIT_INDEX_FILE: scratchIndex,
-      GIT_OBJECT_DIRECTORY: objects,
-      GIT_ALTERNATE_OBJECT_DIRECTORIES: realObjects,
+    const fingerprint = createHash('sha256')
+    for (const path of [...paths].sort()) {
+      fingerprint.update(
+        `${path}\0${fingerprintEntry(join(projectPath, path))}\0`,
+      )
     }
-    if (git(['add', '-A'], env) === undefined) return undefined
-
-    // What is still untracked now is ignored. Directories come back as one
-    // entry ending in "/" and stay out; files go in with `update-index`, which
-    // does not consult .gitignore and reads its paths literally.
-    const ignored = git(
-      [
-        'ls-files',
-        '-z',
-        '--others',
-        '--ignored',
-        '--exclude-standard',
-        '--directory',
-      ],
-      env,
-    )
-    if (ignored === undefined) return undefined
-    const ignoredFiles = ignored
-      .split('\0')
-      .filter((entry) => entry !== '' && !entry.endsWith('/'))
-    if (
-      ignoredFiles.length > 0 &&
-      git(
-        ['update-index', '--add', '-z', '--stdin'],
-        env,
-        `${ignoredFiles.join('\0')}\0`,
-      ) === undefined
-    ) {
-      return undefined
-    }
-
-    return git(['write-tree'], env)?.trim()
+    return fingerprint.digest('hex')
   } catch {
     return undefined
-  } finally {
-    if (scratch !== undefined) {
-      try {
-        rmSync(scratch, { recursive: true, force: true })
-      } catch {
-        // A leftover temp directory is harmless; never mask the caller's flow.
-      }
-    }
   }
 }
 

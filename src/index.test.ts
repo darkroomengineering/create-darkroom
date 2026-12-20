@@ -1,15 +1,17 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import {
   parseArgs,
   personalizePackageJson,
@@ -180,8 +182,24 @@ function git(cwd: string, ...args: string[]): string {
   return result.stdout
 }
 
+const SNAPSHOT_FORMAT = /^[0-9a-f]{64}$/
+
 describe('snapshotTree', () => {
   let projectPath: string
+
+  /** Snapshot and require a real value, so a comparison cannot pass on `undefined`. */
+  function snap(dir = projectPath): string {
+    const value = snapshotTree(dir)
+    expect(value).toMatch(SNAPSHOT_FORMAT)
+    return value as string
+  }
+
+  /** Take a snapshot, apply `mutate`, take another, and require both to be valid. */
+  function around(mutate: () => void): [before: string, after: string] {
+    const before = snap()
+    mutate()
+    return [before, snap()]
+  }
 
   beforeEach(() => {
     projectPath = mkdtempSync(join(tmpdir(), 'create-darkroom-snapshot-'))
@@ -193,114 +211,6 @@ describe('snapshotTree', () => {
 
   afterEach(() => {
     rmSync(projectPath, { recursive: true, force: true })
-  })
-
-  test('is stable while nothing changes', () => {
-    const first = snapshotTree(projectPath)
-    expect(first).toMatch(/^[0-9a-f]{40,64}$/)
-    expect(snapshotTree(projectPath)).toBe(first)
-  })
-
-  test('leaves the repo index untouched', () => {
-    git(projectPath, 'add', 'keep.txt')
-    const indexPath = join(projectPath, '.git', 'index')
-    const indexBefore = readFileSync(indexPath)
-    const stagedBefore = git(projectPath, 'ls-files', '-s')
-    writeFileSync(join(projectPath, 'new.txt'), 'new')
-    expect(snapshotTree(projectPath)).toBeDefined()
-    expect(readFileSync(indexPath).equals(indexBefore)).toBe(true)
-    expect(git(projectPath, 'ls-files', '-s')).toBe(stagedBefore)
-  })
-
-  test('ignores gitignored files', () => {
-    const before = snapshotTree(projectPath)
-    mkdirSync(join(projectPath, 'node_modules'))
-    writeFileSync(join(projectPath, 'node_modules', 'dep.js'), 'x')
-    expect(snapshotTree(projectPath)).toBe(before)
-  })
-
-  test('ignores the contents of ignored directories', () => {
-    mkdirSync(join(projectPath, 'node_modules'))
-    writeFileSync(join(projectPath, 'node_modules', 'dep.js'), 'v1')
-    const before = snapshotTree(projectPath)
-    writeFileSync(join(projectPath, 'node_modules', 'dep.js'), 'v2')
-    expect(snapshotTree(projectPath)).toBe(before)
-  })
-
-  describe('an ignored file', () => {
-    const dotenv = (dir: string) => join(dir, '.env')
-
-    test('counts as changed when setup creates it', () => {
-      const before = snapshotTree(projectPath)
-      writeFileSync(dotenv(projectPath), 'KEY=1\n')
-      expect(snapshotTree(projectPath)).not.toBe(before)
-    })
-
-    test('counts as changed when setup edits it', () => {
-      writeFileSync(dotenv(projectPath), 'KEY=1\n')
-      const before = snapshotTree(projectPath)
-      writeFileSync(dotenv(projectPath), 'KEY=2\n')
-      expect(snapshotTree(projectPath)).not.toBe(before)
-    })
-
-    test('counts as changed when setup deletes it', () => {
-      writeFileSync(dotenv(projectPath), 'KEY=1\n')
-      const before = snapshotTree(projectPath)
-      rmSync(dotenv(projectPath))
-      expect(snapshotTree(projectPath)).not.toBe(before)
-    })
-
-    test('counts as changed when it sits in a nested directory', () => {
-      mkdirSync(join(projectPath, 'sub'))
-      writeFileSync(join(projectPath, 'sub', '.env'), 'KEY=1\n')
-      const before = snapshotTree(projectPath)
-      writeFileSync(join(projectPath, 'sub', '.env'), 'KEY=2\n')
-      expect(snapshotTree(projectPath)).not.toBe(before)
-    })
-
-    test('with a glob character in its name is read literally', () => {
-      writeFileSync(
-        join(projectPath, '.gitignore'),
-        'node_modules/\n.env\n*.log\n',
-      )
-      writeFileSync(join(projectPath, '[a]*.log'), 'one')
-      const before = snapshotTree(projectPath)
-      writeFileSync(join(projectPath, '[a]*.log'), 'two')
-      expect(snapshotTree(projectPath)).not.toBe(before)
-    })
-  })
-
-  test('writes no objects into the clone', () => {
-    commitAll()
-    const objectsBefore = git(projectPath, 'count-objects', '-v')
-    writeFileSync(join(projectPath, 'untracked.txt'), 'secret untracked\n')
-    writeFileSync(join(projectPath, '.env'), 'KEY=1\n')
-    writeFileSync(join(projectPath, 'keep.txt'), 'edited\n')
-    expect(snapshotTree(projectPath)).toMatch(/^[0-9a-f]{40,64}$/)
-    expect(git(projectPath, 'count-objects', '-v')).toBe(objectsBefore)
-    // The blob is not recoverable from the clone either.
-    const blob = git(projectPath, 'hash-object', 'untracked.txt').trim()
-    expect(
-      spawnSync('git', ['cat-file', '-e', blob], { cwd: projectPath }).status,
-    ).not.toBe(0)
-  })
-
-  const mutations: [label: string, mutate: (dir: string) => void][] = [
-    [
-      'an edited file',
-      (dir) => writeFileSync(join(dir, 'keep.txt'), 'edited\n'),
-    ],
-    ['a deleted file', (dir) => rmSync(join(dir, 'keep.txt'))],
-    [
-      'a new untracked file',
-      (dir) => writeFileSync(join(dir, 'new.txt'), 'new'),
-    ],
-  ]
-
-  test.each(mutations)('changes after %s', (_label, mutate) => {
-    const before = snapshotTree(projectPath)
-    mutate(projectPath)
-    expect(snapshotTree(projectPath)).not.toBe(before)
   })
 
   function commitAll(): void {
@@ -322,12 +232,159 @@ describe('snapshotTree', () => {
     )
   }
 
-  test('changes when a file that already differs from HEAD is edited again', () => {
+  test('is stable while nothing changes', () => {
+    expect(snap()).toBe(snap())
+  })
+
+  test('leaves the repo index untouched', () => {
+    git(projectPath, 'add', 'keep.txt')
+    const indexPath = join(projectPath, '.git', 'index')
+    const indexBefore = readFileSync(indexPath)
+    const stagedBefore = git(projectPath, 'ls-files', '-s')
+    writeFileSync(join(projectPath, 'new.txt'), 'new')
+    snap()
+    expect(readFileSync(indexPath).equals(indexBefore)).toBe(true)
+    expect(git(projectPath, 'ls-files', '-s')).toBe(stagedBefore)
+  })
+
+  test('writes no objects into the clone', () => {
     commitAll()
-    writeFileSync(join(projectPath, 'package.json'), '{"name":"a"}\n')
-    const before = snapshotTree(projectPath)
-    writeFileSync(join(projectPath, 'package.json'), '{"name":"b"}\n')
-    expect(snapshotTree(projectPath)).not.toBe(before)
+    const objectsBefore = git(projectPath, 'count-objects', '-v')
+    writeFileSync(join(projectPath, 'untracked.txt'), 'secret untracked\n')
+    writeFileSync(join(projectPath, '.env'), 'KEY=1\n')
+    writeFileSync(join(projectPath, 'keep.txt'), 'edited\n')
+    snap()
+    expect(git(projectPath, 'count-objects', '-v')).toBe(objectsBefore)
+    // The blob is not recoverable from the clone either.
+    const blob = git(projectPath, 'hash-object', 'untracked.txt').trim()
+    expect(
+      spawnSync('git', ['cat-file', '-e', blob], { cwd: projectPath }).status,
+    ).not.toBe(0)
+  })
+
+  test('runs no clean filter and writes nothing outside the clone', () => {
+    const marker = join(
+      projectPath,
+      '..',
+      `${basename(projectPath)}-filter-ran`,
+    )
+    git(projectPath, 'config', 'filter.probe.clean', `cat; touch '${marker}'`)
+    writeFileSync(join(projectPath, '.gitattributes'), '* filter=probe\n')
+    writeFileSync(join(projectPath, '.env'), 'KEY=1\n')
+    writeFileSync(join(projectPath, 'untracked.txt'), 'untracked\n')
+    git(projectPath, 'add', 'keep.txt')
+    try {
+      // Control: git itself runs the probe when it stages a file.
+      expect(existsSync(marker)).toBe(true)
+      rmSync(marker)
+
+      snap()
+      expect(existsSync(marker)).toBe(false)
+    } finally {
+      rmSync(marker, { force: true })
+    }
+  })
+
+  test('ignores the contents of ignored directories', () => {
+    mkdirSync(join(projectPath, 'node_modules'))
+    writeFileSync(join(projectPath, 'node_modules', 'dep.js'), 'v1')
+    const [before, after] = around(() =>
+      writeFileSync(join(projectPath, 'node_modules', 'dep.js'), 'v2'),
+    )
+    expect(after).toBe(before)
+  })
+
+  describe('an ignored file', () => {
+    const dotenv = (dir: string) => join(dir, '.env')
+
+    test('counts as changed when setup creates it', () => {
+      const [before, after] = around(() =>
+        writeFileSync(dotenv(projectPath), 'KEY=1\n'),
+      )
+      expect(after).not.toBe(before)
+    })
+
+    test('counts as changed when setup edits it', () => {
+      writeFileSync(dotenv(projectPath), 'KEY=1\n')
+      const [before, after] = around(() =>
+        writeFileSync(dotenv(projectPath), 'KEY=2\n'),
+      )
+      expect(after).not.toBe(before)
+    })
+
+    test('counts as changed when setup deletes it', () => {
+      writeFileSync(dotenv(projectPath), 'KEY=1\n')
+      const [before, after] = around(() => rmSync(dotenv(projectPath)))
+      expect(after).not.toBe(before)
+    })
+
+    test('counts as changed when it sits in a nested directory', () => {
+      mkdirSync(join(projectPath, 'sub'))
+      writeFileSync(join(projectPath, 'sub', '.env'), 'KEY=1\n')
+      const [before, after] = around(() =>
+        writeFileSync(join(projectPath, 'sub', '.env'), 'KEY=2\n'),
+      )
+      expect(after).not.toBe(before)
+    })
+
+    test('with a glob character in its name is read literally', () => {
+      writeFileSync(
+        join(projectPath, '.gitignore'),
+        'node_modules/\n.env\n*.log\n',
+      )
+      writeFileSync(join(projectPath, '[a]*.log'), 'one')
+      const [before, after] = around(() =>
+        writeFileSync(join(projectPath, '[a]*.log'), 'two'),
+      )
+      expect(after).not.toBe(before)
+    })
+  })
+
+  describe('changes after', () => {
+    const mutations: [label: string, mutate: (dir: string) => void][] = [
+      [
+        'an edited file',
+        (dir) => writeFileSync(join(dir, 'keep.txt'), 'edited\n'),
+      ],
+      ['a deleted file', (dir) => rmSync(join(dir, 'keep.txt'))],
+      [
+        'a new untracked file',
+        (dir) => writeFileSync(join(dir, 'new.txt'), 'new'),
+      ],
+      ['a mode change', (dir) => chmodSync(join(dir, 'keep.txt'), 0o755)],
+    ]
+
+    test.each(mutations)('%s', (_label, mutate) => {
+      const [before, after] = around(() => mutate(projectPath))
+      expect(after).not.toBe(before)
+    })
+
+    test('a symlink retarget', () => {
+      symlinkSync('keep.txt', join(projectPath, 'link'))
+      const [before, after] = around(() => {
+        rmSync(join(projectPath, 'link'))
+        symlinkSync('package.json', join(projectPath, 'link'))
+      })
+      expect(after).not.toBe(before)
+    })
+
+    test('a dangling symlink retarget', () => {
+      symlinkSync('missing-one', join(projectPath, 'link'))
+      const [before, after] = around(() => {
+        rmSync(join(projectPath, 'link'))
+        symlinkSync('missing-two', join(projectPath, 'link'))
+      })
+      expect(after).not.toBe(before)
+    })
+
+    test('a file edited again that already differs from HEAD', () => {
+      commitAll()
+      writeFileSync(join(projectPath, 'package.json'), '{"name":"a"}\n')
+      const [before, after] = around(() =>
+        writeFileSync(join(projectPath, 'package.json'), '{"name":"b"}\n'),
+      )
+      expect(after).not.toBe(before)
+    })
   })
 
   describe('a tracked file that a .gitignore rule matches', () => {
@@ -345,32 +402,39 @@ describe('snapshotTree', () => {
     })
 
     test('counts as changed when edited', () => {
-      const before = snapshotTree(projectPath)
-      writeFileSync(join(projectPath, 'generated.txt'), 'v2\n')
-      expect(snapshotTree(projectPath)).not.toBe(before)
+      const [before, after] = around(() =>
+        writeFileSync(join(projectPath, 'generated.txt'), 'v2\n'),
+      )
+      expect(after).not.toBe(before)
     })
 
     test('counts as changed when deleted', () => {
-      const before = snapshotTree(projectPath)
-      rmSync(join(projectPath, 'generated.txt'))
-      expect(snapshotTree(projectPath)).not.toBe(before)
+      const [before, after] = around(() =>
+        rmSync(join(projectPath, 'generated.txt')),
+      )
+      expect(after).not.toBe(before)
     })
   })
 
   test('works in a repository with no commits and no index file yet', () => {
     expect(existsSync(join(projectPath, '.git', 'index'))).toBe(false)
-    expect(snapshotTree(projectPath)).toMatch(/^[0-9a-f]{40,64}$/)
+    snap()
   })
 
-  test('is undefined, not a throw, when the scratch directory cannot be created', () => {
-    const saved = process.env.TMPDIR
-    process.env.TMPDIR = join(projectPath, 'does-not-exist')
+  test('is undefined, not a throw, when a file cannot be read', () => {
+    const locked = join(projectPath, 'keep.txt')
+    chmodSync(locked, 0o000)
     try {
+      // Skipped as root, where mode 000 is still readable.
+      if (process.getuid?.() === 0) return
       expect(snapshotTree(projectPath)).toBeUndefined()
     } finally {
-      if (saved === undefined) delete process.env.TMPDIR
-      else process.env.TMPDIR = saved
+      chmodSync(locked, 0o644)
     }
+  })
+
+  test('is undefined, not a throw, when the directory does not exist', () => {
+    expect(snapshotTree(join(projectPath, 'does-not-exist'))).toBeUndefined()
   })
 
   test('is undefined outside a git repository', () => {
