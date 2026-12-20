@@ -186,7 +186,7 @@ describe('snapshotTree', () => {
   beforeEach(() => {
     projectPath = mkdtempSync(join(tmpdir(), 'create-darkroom-snapshot-'))
     git(projectPath, 'init', '--quiet')
-    writeFileSync(join(projectPath, '.gitignore'), 'node_modules/\n')
+    writeFileSync(join(projectPath, '.gitignore'), 'node_modules/\n.env\n')
     writeFileSync(join(projectPath, 'package.json'), '{}\n')
     writeFileSync(join(projectPath, 'keep.txt'), 'keep\n')
   })
@@ -217,6 +217,72 @@ describe('snapshotTree', () => {
     mkdirSync(join(projectPath, 'node_modules'))
     writeFileSync(join(projectPath, 'node_modules', 'dep.js'), 'x')
     expect(snapshotTree(projectPath)).toBe(before)
+  })
+
+  test('ignores the contents of ignored directories', () => {
+    mkdirSync(join(projectPath, 'node_modules'))
+    writeFileSync(join(projectPath, 'node_modules', 'dep.js'), 'v1')
+    const before = snapshotTree(projectPath)
+    writeFileSync(join(projectPath, 'node_modules', 'dep.js'), 'v2')
+    expect(snapshotTree(projectPath)).toBe(before)
+  })
+
+  describe('an ignored file', () => {
+    const dotenv = (dir: string) => join(dir, '.env')
+
+    test('counts as changed when setup creates it', () => {
+      const before = snapshotTree(projectPath)
+      writeFileSync(dotenv(projectPath), 'KEY=1\n')
+      expect(snapshotTree(projectPath)).not.toBe(before)
+    })
+
+    test('counts as changed when setup edits it', () => {
+      writeFileSync(dotenv(projectPath), 'KEY=1\n')
+      const before = snapshotTree(projectPath)
+      writeFileSync(dotenv(projectPath), 'KEY=2\n')
+      expect(snapshotTree(projectPath)).not.toBe(before)
+    })
+
+    test('counts as changed when setup deletes it', () => {
+      writeFileSync(dotenv(projectPath), 'KEY=1\n')
+      const before = snapshotTree(projectPath)
+      rmSync(dotenv(projectPath))
+      expect(snapshotTree(projectPath)).not.toBe(before)
+    })
+
+    test('counts as changed when it sits in a nested directory', () => {
+      mkdirSync(join(projectPath, 'sub'))
+      writeFileSync(join(projectPath, 'sub', '.env'), 'KEY=1\n')
+      const before = snapshotTree(projectPath)
+      writeFileSync(join(projectPath, 'sub', '.env'), 'KEY=2\n')
+      expect(snapshotTree(projectPath)).not.toBe(before)
+    })
+
+    test('with a glob character in its name is read literally', () => {
+      writeFileSync(
+        join(projectPath, '.gitignore'),
+        'node_modules/\n.env\n*.log\n',
+      )
+      writeFileSync(join(projectPath, '[a]*.log'), 'one')
+      const before = snapshotTree(projectPath)
+      writeFileSync(join(projectPath, '[a]*.log'), 'two')
+      expect(snapshotTree(projectPath)).not.toBe(before)
+    })
+  })
+
+  test('writes no objects into the clone', () => {
+    commitAll()
+    const objectsBefore = git(projectPath, 'count-objects', '-v')
+    writeFileSync(join(projectPath, 'untracked.txt'), 'secret untracked\n')
+    writeFileSync(join(projectPath, '.env'), 'KEY=1\n')
+    writeFileSync(join(projectPath, 'keep.txt'), 'edited\n')
+    expect(snapshotTree(projectPath)).toMatch(/^[0-9a-f]{40,64}$/)
+    expect(git(projectPath, 'count-objects', '-v')).toBe(objectsBefore)
+    // The blob is not recoverable from the clone either.
+    const blob = git(projectPath, 'hash-object', 'untracked.txt').trim()
+    expect(
+      spawnSync('git', ['cat-file', '-e', blob], { cwd: projectPath }).status,
+    ).not.toBe(0)
   })
 
   const mutations: [label: string, mutate: (dir: string) => void][] = [
@@ -338,9 +404,14 @@ describe('setupFailureMessage', () => {
     [undefined, 'abc'],
     ['abc', undefined],
     [undefined, undefined],
-  ])('treats a missing snapshot (%s, %s) as changed', (before, after) => {
-    expect(setupFailureMessage(before, after, 'my-project')).toContain(
-      'after changing files',
-    )
-  })
+  ])(
+    'says it cannot tell when a snapshot is missing (%s, %s)',
+    (before, after) => {
+      const message = setupFailureMessage(before, after, 'my-project')
+      expect(message).toBe(
+        'setup:project failed and create-darkroom could not tell whether it changed files in my-project. Check `git status` and the recovery steps it printed above before re-running it',
+      )
+      expect(message).not.toContain('intact')
+    },
+  )
 })

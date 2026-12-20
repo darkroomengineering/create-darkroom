@@ -27,6 +27,7 @@ import { spawnSync } from 'node:child_process'
 import {
   copyFileSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -231,46 +232,99 @@ function removeStarterOnlyPaths(projectPath: string): void {
 
 /**
  * Fingerprint the project's working tree as a git tree hash, or undefined when
- * git cannot produce one. The hash comes from a throwaway index seeded with a
- * copy of the clone's real index, so the real index and HEAD are untouched. The
- * seed matters: `git add -A` skips an ignored file only while it is untracked,
- * so the starter's tracked files stay covered even when a `.gitignore` rule
- * matches them. The hash covers contents, untracked files and deletions.
- * `git status` would miss a file that setup edits while it already shows as
- * modified, which is every file the scaffold touched earlier.
+ * git cannot produce one. It covers contents, untracked files, deletions and
+ * ignored files (a dotenv file, for example); ignored directories
+ * (`node_modules`, `.next`) are left out so the walk stays cheap. `git status`
+ * would miss a file that setup edits while it already shows as modified, which
+ * is every file the scaffold touched earlier.
+ *
+ * The clone is only read. The hash comes from a throwaway index seeded with a
+ * copy of the real one (`git add -A` skips an ignored file only while it is
+ * untracked, so tracked files stay covered even when a `.gitignore` rule
+ * matches them) and a throwaway object directory that borrows the real objects
+ * as alternates, so no blob of an untracked file lands in `.git/objects`.
  *
  * Never throws: setup must still run, and its own failure must stay visible,
- * so any error here yields undefined, which callers treat as "changed".
+ * so any error here yields undefined, which callers report as "unknown".
  */
 export function snapshotTree(projectPath: string): string | undefined {
-  let indexDir: string | undefined
+  let scratch: string | undefined
   try {
-    indexDir = mkdtempSync(join(tmpdir(), 'create-darkroom-index-'))
-    const scratchIndex = join(indexDir, 'index')
-    const options = {
-      cwd: projectPath,
-      encoding: 'utf8',
-      env: { ...process.env, GIT_INDEX_FILE: scratchIndex },
-    } as const
+    scratch = mkdtempSync(join(tmpdir(), 'create-darkroom-snapshot-'))
+    const objects = join(scratch, 'objects')
+    mkdirSync(objects)
+    const scratchIndex = join(scratch, 'index')
 
-    const located = spawnSync('git', ['rev-parse', '--git-path', 'index'], {
-      cwd: projectPath,
-      encoding: 'utf8',
-    })
-    if (located.status !== 0) return undefined
-    const realIndex = resolve(projectPath, located.stdout.trim())
+    const git = (
+      args: string[],
+      extraEnv: Record<string, string> = {},
+      input?: string,
+    ): string | undefined => {
+      const result = spawnSync('git', args, {
+        cwd: projectPath,
+        encoding: 'utf8',
+        env: { ...process.env, ...extraEnv },
+        input,
+        maxBuffer: 256 * 1024 * 1024,
+      })
+      return result.status === 0 ? result.stdout : undefined
+    }
+
+    const gitPath = (name: string): string | undefined => {
+      const located = git(['rev-parse', '--git-path', name])
+      return located === undefined
+        ? undefined
+        : resolve(projectPath, located.trim())
+    }
+    const realIndex = gitPath('index')
+    const realObjects = gitPath('objects')
+    if (realIndex === undefined || realObjects === undefined) return undefined
     // A repo with no staged files and no commits has no index file yet.
     if (existsSync(realIndex)) copyFileSync(realIndex, scratchIndex)
 
-    if (spawnSync('git', ['add', '-A'], options).status !== 0) return undefined
-    const tree = spawnSync('git', ['write-tree'], options)
-    return tree.status === 0 ? tree.stdout.trim() : undefined
+    const env = {
+      GIT_INDEX_FILE: scratchIndex,
+      GIT_OBJECT_DIRECTORY: objects,
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: realObjects,
+    }
+    if (git(['add', '-A'], env) === undefined) return undefined
+
+    // What is still untracked now is ignored. Directories come back as one
+    // entry ending in "/" and stay out; files go in with `update-index`, which
+    // does not consult .gitignore and reads its paths literally.
+    const ignored = git(
+      [
+        'ls-files',
+        '-z',
+        '--others',
+        '--ignored',
+        '--exclude-standard',
+        '--directory',
+      ],
+      env,
+    )
+    if (ignored === undefined) return undefined
+    const ignoredFiles = ignored
+      .split('\0')
+      .filter((entry) => entry !== '' && !entry.endsWith('/'))
+    if (
+      ignoredFiles.length > 0 &&
+      git(
+        ['update-index', '--add', '-z', '--stdin'],
+        env,
+        `${ignoredFiles.join('\0')}\0`,
+      ) === undefined
+    ) {
+      return undefined
+    }
+
+    return git(['write-tree'], env)?.trim()
   } catch {
     return undefined
   } finally {
-    if (indexDir !== undefined) {
+    if (scratch !== undefined) {
       try {
-        rmSync(indexDir, { recursive: true, force: true })
+        rmSync(scratch, { recursive: true, force: true })
       } catch {
         // A leftover temp directory is harmless; never mask the caller's flow.
       }
@@ -279,16 +333,19 @@ export function snapshotTree(projectPath: string): string | undefined {
 }
 
 /**
- * Explain a failed `setup:project`. The tree is only known to be untouched when
- * both snapshots exist and match; a missing snapshot counts as changed, because
- * telling someone to re-run over a half-applied setup is the worse mistake.
+ * Explain a failed `setup:project`. "Unchanged" needs both snapshots to exist
+ * and match. "Changed" needs both to exist and differ. If either is missing,
+ * the CLI cannot say either way and does not claim recovery steps were printed.
  */
 export function setupFailureMessage(
   before: string | undefined,
   after: string | undefined,
   directory: string,
 ): string {
-  if (before !== undefined && before === after) {
+  if (before === undefined || after === undefined) {
+    return `setup:project failed and create-darkroom could not tell whether it changed files in ${directory}. Check \`git status\` and the recovery steps it printed above before re-running it`
+  }
+  if (before === after) {
     return `setup:project failed before changing any files. Re-run \`bun run setup:project\` in ${directory}`
   }
   return `setup:project failed after changing files in ${directory}. Follow the recovery steps it printed above before re-running it`
