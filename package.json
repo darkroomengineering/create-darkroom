@@ -14,9 +14,9 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "dev": "bun ./src/index.ts",
-    "check": "biome check && tsc --noEmit && bun test",
-    "lint": "biome lint",
-    "lint:fix": "biome lint --write",
+    "check": "bun lint --no-script --threads=4 --report-unused-disable-directives --max-warnings=0 && bun fmt --no-script --check && tsc --noEmit && bun test",
+    "lint": "bun lint --no-script --threads=4 --report-unused-disable-directives --max-warnings=0",
+    "lint:fix": "bun lint --no-script --threads=4 --fix",
     "format": "bun fmt --no-script",
     "format:check": "bun fmt --no-script --check",
     "typecheck": "tsc --noEmit",

@@ -19,4 +19,7 @@ jobs:
           bun-version-file: package.json
       - run: bun install --frozen-lockfile
       - run: bun run check
+      - name: Lint annotations
+        if: failure()
+        run: bun lint --no-script --threads=4 --format=github
       - run: bun run build
