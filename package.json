@@ -17,7 +17,8 @@
     "check": "biome check && tsc --noEmit && bun test",
     "lint": "biome lint",
     "lint:fix": "biome lint --write",
-    "format": "biome format --write .",
+    "format": "bun fmt --no-script",
+    "format:check": "bun fmt --no-script --check",
     "typecheck": "tsc --noEmit",
     "prepublishOnly": "bun run check && bun run build",
     "test": "bun test"
